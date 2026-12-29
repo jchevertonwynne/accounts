@@ -470,6 +470,21 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
     // One way only, and in that app only.
     assert_eq!(w.caller(&sam_app).await.1["access"], json!([]));
 
+    // The same, asked with nobody there.
+    let coach_id = w.caller(&coach_app).await.1["account"]["id"].clone();
+    let allows = async |token: &str, account: &Value, permission: &str, owner: &Value| {
+        let q = json!({"account": account, "permission": permission, "owner": owner});
+        w.api(token, "POST", "/v1/allows", q).await.1["allowed"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(allows("weight-token", &coach_id, "entries:read", &sam_id).await);
+    assert!(allows("weight-token", &sam_id, "anything", &sam_id).await);
+    assert!(!allows("weight-token", &coach_id, "entries:write", &sam_id).await);
+    assert!(!allows("weight-token", &sam_id, "entries:read", &coach_id).await);
+    assert!(!allows("warmups-token", &coach_id, "entries:read", &sam_id).await);
+    assert!(!allows("weight-token", &json!("x"), "entries:read", &json!("x")).await);
+
     // A role the app stops declaring opens nothing.
     let without = json!({"label": "Weight tracker"});
     w.api("weight-token", "PUT", "/v1/manifest", without).await;
@@ -496,6 +511,7 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
         "the coach can leave"
     );
     sam.post("/grants/revoke", &[("id", &id)]).await;
+    assert!(!allows("weight-token", &coach_id, "entries:read", &sam_id).await);
     assert_eq!(w.caller(&coach_app).await.1["access"], json!([]));
 
     assert_eq!(

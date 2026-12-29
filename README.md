@@ -75,6 +75,7 @@ sees only its own sessions, settings and grants.
 | `PUT /v1/manifest` | declare the app's label, roles and settings; call it at startup |
 | `POST /v1/token` | `{code, code_verifier, redirect_uri}` → `{token, caller}` |
 | `POST /v1/caller` | `{token}` → the caller, or 404 once the session has ended |
+| `POST /v1/allows` | `{account, permission, owner}` → `{allowed}`, for something an app does with nobody there, such as a reminder |
 | `PUT /v1/settings` | `{token, settings}` → replace that account's settings |
 | `POST /v1/sign-out` | `{token}` → end the app's session |
 | `GET /backup.db` | the database, for the backup job's own token |
@@ -122,8 +123,8 @@ make check   # rustfmt, clippy, tests: what CI runs
 ```
 
 `make run` uses `--dev-login`, which stands in for Google and is refused unless
-`--public-url` is localhost. It registers one app, `example`, on port 8080 with
-the token `example-dev-token`.
+`--public-url` is localhost. It registers `example` on port 8080 with the token
+`example-dev-token`, and `warmups` on port 8097 with `warmups-dev-token`.
 
 In production it takes `--google-client-id` and `--google-client-secret-file`
 instead. The Google client's redirect address is `/auth/google/callback` on the

@@ -677,6 +677,43 @@ impl Db {
             .await
     }
 
+    /// Whether `account` may do `permission` to `owner`'s data in `app`: to
+    /// their own always, and to someone else's by the role they were given.
+    /// Never while either is disabled.
+    pub async fn allows(
+        &self,
+        app: String,
+        account: String,
+        permission: String,
+        owner: String,
+    ) -> Result<bool> {
+        self.run("db.Allows", move |c| {
+            let mut active = c.prepare(
+                "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = ? AND disabled_at IS NULL)",
+            )?;
+            for id in [&account, &owner] {
+                if !active.query_row([id], |r| r.get::<_, bool>(0))? {
+                    return Ok(false);
+                }
+            }
+            if account == owner {
+                return Ok(true);
+            }
+            let role: Option<String> = c
+                .query_row(
+                    "SELECT role FROM grants WHERE app = ? AND subject = ? AND grantee = ?",
+                    [&app, &owner, &account],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let manifest = find_manifest(c, &app)?.unwrap_or_default();
+            Ok(role
+                .and_then(|role| manifest.roles.get(&role))
+                .is_some_and(|role| role.can.contains(&permission)))
+        })
+        .await
+    }
+
     pub async fn end_app_session(&self, app: String, token: String) -> Result<()> {
         self.run("db.EndAppSession", move |c| {
             c.execute(

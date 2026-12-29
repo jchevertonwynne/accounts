@@ -28,6 +28,7 @@ pub fn router(server: &Server) -> Router {
         .route("/v1/manifest", put(put_manifest))
         .route("/v1/token", post(token))
         .route("/v1/caller", post(caller))
+        .route("/v1/allows", post(allows))
         .route("/v1/settings", put(put_settings))
         .route("/v1/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(64 << 10))
@@ -143,6 +144,24 @@ async fn caller(
 ) -> Result<Json<Caller>, Error> {
     let caller = s.db.caller(app, session.token, (s.now)()).await?;
     caller.map(Json).ok_or_else(no_session)
+}
+
+#[derive(Deserialize)]
+struct Question {
+    account: String,
+    permission: String,
+    owner: String,
+}
+
+/// Whether `account` may do `permission` to `owner`'s data, for something an
+/// app does with nobody there, such as sending a coach a reminder.
+async fn allows(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(q): Json<Question>,
+) -> Result<Json<Value>, Error> {
+    let allowed = s.db.allows(app, q.account, q.permission, q.owner).await?;
+    Ok(Json(json!({ "allowed": allowed })))
 }
 
 #[derive(Deserialize)]

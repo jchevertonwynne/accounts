@@ -1,7 +1,16 @@
 {
   "example": {
     "url": "http://localhost:8080/",
-    "redirect_uris": ["http://localhost:8080/auth/callback"],
+    "redirect_uris": [
+      "http://localhost:8080/auth/callback"
+    ],
     "token_sha256": "e18468a8e49271d484ca366147ad3bf9efffdb1b602126108cd77f88d6533fe1"
+  },
+  "warmups": {
+    "url": "http://localhost:8097/",
+    "redirect_uris": [
+      "http://localhost:8097/auth/callback"
+    ],
+    "token_sha256": "5549032a2f1bdd10d724d9069a7cd1a03e624c8d889f557bcc56ef7dc50afaef"
   }
 }
