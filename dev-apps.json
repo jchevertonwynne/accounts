@@ -1,0 +1,7 @@
+{
+  "example": {
+    "url": "http://localhost:8080/",
+    "redirect_uris": ["http://localhost:8080/auth/callback"],
+    "token_sha256": "e18468a8e49271d484ca366147ad3bf9efffdb1b602126108cd77f88d6533fe1"
+  }
+}

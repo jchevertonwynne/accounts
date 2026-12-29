@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}You're invited{% endblock %}
+{% block main %}
+<section>
+	<h1>Hi {{ name }}, you're invited</h1>
+	<p>Sign in with Google to create your account. We only ask Google for your email address.</p>
+	<a class="button" href="/login?invite={{ token|urlencode }}">Sign in with Google</a>
+</section>
+{% endblock %}

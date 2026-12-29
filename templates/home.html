@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% import "items.html" as list %}
+{% block main %}
+<section>
+	<h1>Hi {{ user.name }}</h1>
+	<p>You're signed in as {{ user.email }}. Only your name is shown to people you share with.</p>
+	<form method="post" action="/name" class="stack">
+		<label for="name">Your name</label>
+		<div class="row"><input id="name" name="name" value="{{ user.name }}" maxlength="40" required><button>Save</button></div>
+	</form>
+</section>
+{% if !apps.is_empty() %}
+<section>
+	<h2>Your apps</h2>
+	<ul>
+	{%- for a in apps %}
+		<li><a href="{{ a.url }}">{{ a.label }}</a></li>
+	{%- endfor %}
+	</ul>
+</section>
+{% endif %}
+{% if !choices.is_empty() || !given.is_empty() || !shares.is_empty() %}
+<section>
+	<h2>Who can see your data</h2>
+	{% if given.is_empty() %}<p>Only you.</p>{% else %}{% call list::items(given, "/grants/revoke", "Remove") %}{% endcall %}{% endif %}
+	{% if !shares.is_empty() %}
+	<h3>Links you've made</h3>
+	{% call list::items(shares, "/shares/withdraw", "Withdraw") %}{% endcall %}
+	{% endif %}
+	{% if !choices.is_empty() %}
+	<form method="post" action="/shares" class="stack">
+		<label for="role">Share with someone</label>
+		<div class="row">
+			<select id="role" name="role">
+			{%- for c in choices %}
+				<option value="{{ c.value }}">{{ c.label }}</option>
+			{%- endfor %}
+			</select>
+			<button>Create link</button>
+		</div>
+	</form>
+	{% endif %}
+</section>
+{% endif %}
+{% if !received.is_empty() %}
+<section>
+	<h2>Shared with you</h2>
+	{% call list::items(received, "/grants/revoke", "Leave") %}{% endcall %}
+</section>
+{% endif %}
+{% if user.owner %}
+<section>
+	<h2>People</h2>
+	<ul>
+	{%- for a in accounts %}
+		<li>
+			<div><strong>{{ a.name }}</strong><span>{{ a.email }}{% if a.owner %}, owner{% endif %}{% if a.disabled %}, disabled{% endif %}</span></div>
+			{%- if !a.owner %}
+			<form method="post" action="/accounts/{% if a.disabled %}enable{% else %}disable{% endif %}">
+				<input type="hidden" name="id" value="{{ a.id }}">
+				<button class="quiet" aria-label="{% if a.disabled %}Enable{% else %}Disable{% endif %}: {{ a.name }}">{% if a.disabled %}Enable{% else %}Disable{% endif %}</button>
+			</form>
+			{%- endif %}
+		</li>
+	{%- endfor %}
+	</ul>
+	{% if !invites.is_empty() %}
+	<h3>Invites</h3>
+	{% call list::items(invites, "/invites/withdraw", "Withdraw") %}{% endcall %}
+	{% endif %}
+	<form method="post" action="/invites" class="stack">
+		<label for="invite">Invite someone, by name</label>
+		<div class="row"><input id="invite" name="name" maxlength="40" required><button>Create link</button></div>
+	</form>
+</section>
+{% endif %}
+<section>
+	<h2>Sign out</h2>
+	<div class="row">
+		<form method="post" action="/logout"><button class="quiet">This browser</button></form>
+		<form method="post" action="/logout/everywhere"><button class="quiet">Everywhere</button></form>
+	</div>
+</section>
+{% endblock %}

@@ -1,0 +1,672 @@
+//! The whole service, driven as browsers, apps and Google drive it.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http_body_util::BodyExt as _;
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+use url::Url;
+
+use crate::apps::Registry;
+use crate::db::{Db, LINK_LIFE, SESSION_LIFE};
+use crate::google::Google;
+use crate::{Login, Server, api, secret, web};
+
+const SITE: &str = "https://accounts.test";
+const CALLBACK: &str = "https://weight.test/callback";
+const VERIFIER: &str = "a-verifier-the-app-made-up";
+
+struct World {
+    server: Server,
+    now: Arc<AtomicI64>,
+    _dir: tempfile::TempDir,
+}
+
+async fn world() -> World {
+    world_with(Login::Dev).await
+}
+
+async fn world_with(login: Login) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("accounts.db")).unwrap();
+    db.seed_owner("owner@x.com", 0).await.unwrap();
+    let app = |host: &str, token: &str| {
+        json!({
+            "url": format!("https://{host}.test/"),
+            "redirect_uris": [format!("https://{host}.test/callback")],
+            "token_sha256": secret::hash(token),
+        })
+    };
+    let apps = json!({"weight": app("weight", "weight-token"), "warmups": app("warmups", "warmups-token")});
+    let now = Arc::new(AtomicI64::new(1_000_000));
+    let clock = Arc::clone(&now);
+    let world = World {
+        server: Server {
+            db,
+            now: Arc::new(move || clock.load(Ordering::Relaxed)),
+            apps: Arc::new(Registry::parse(&apps.to_string()).unwrap()),
+            login: Arc::new(login),
+            public_url: Arc::new(SITE.parse().unwrap()),
+            backup_token: "backup-token".into(),
+        },
+        now,
+        _dir: dir,
+    };
+    let manifest = json!({
+        "label": "Weight tracker",
+        "roles": {"coach": {"label": "Coach (read only)", "can": ["entries:read"]}},
+        "settings": {"unit": {"type": "string", "enum": ["kg", "lb"], "default": "kg"}},
+    });
+    let (status, _) = world
+        .api("weight-token", "PUT", "/v1/manifest", manifest)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    world
+}
+
+struct Reply {
+    status: StatusCode,
+    location: String,
+    body: String,
+}
+
+impl World {
+    fn advance(&self, seconds: i64) {
+        self.now.fetch_add(seconds, Ordering::Relaxed);
+    }
+
+    async fn api(&self, token: &str, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = api::router(&self.server).oneshot(req).await.unwrap();
+        let status = res.status();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    async fn caller(&self, session: &str) -> (StatusCode, Value) {
+        self.api(
+            "weight-token",
+            "POST",
+            "/v1/caller",
+            json!({"token": session}),
+        )
+        .await
+    }
+
+    /// Signs `email` in, with an invite from the owner if they need one.
+    async fn browser(&self, email: &str) -> Browser<'_> {
+        let mut browser = Browser::new(self);
+        let mut invite = String::new();
+        if email != "owner@x.com" {
+            let mut owner = Browser::new(self);
+            owner.dev_login("owner@x.com", "").await;
+            invite = owner
+                .new_link("/invites", &[("name", email.split('@').next().unwrap())])
+                .await;
+        }
+        let res = browser.dev_login(email, &invite).await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+        browser
+    }
+}
+
+struct Browser<'a> {
+    world: &'a World,
+    cookies: BTreeMap<String, String>,
+}
+
+impl<'a> Browser<'a> {
+    fn new(world: &'a World) -> Self {
+        Browser {
+            world,
+            cookies: BTreeMap::new(),
+        }
+    }
+
+    async fn send(&mut self, mut req: Request) -> Reply {
+        let cookies: Vec<_> = self
+            .cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        req.headers_mut()
+            .insert(header::COOKIE, cookies.join("; ").parse().unwrap());
+        let res = web::router(&self.world.server).oneshot(req).await.unwrap();
+        for cookie in res.headers().get_all(header::SET_COOKIE) {
+            let cookie = cookie.to_str().unwrap();
+            assert!(
+                cookie.starts_with("__Host-") && cookie.contains("; Secure"),
+                "{cookie}"
+            );
+            assert!(cookie.contains("; HttpOnly; SameSite=Lax"), "{cookie}");
+            let (name, value) = cookie.split(';').next().unwrap().split_once('=').unwrap();
+            self.cookies.insert(name.into(), value.into());
+        }
+        Reply {
+            status: res.status(),
+            location: res
+                .headers()
+                .get(header::LOCATION)
+                .map(|v| v.to_str().unwrap().to_string())
+                .unwrap_or_default(),
+            body: String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap(),
+        }
+    }
+
+    async fn get(&mut self, uri: &str) -> Reply {
+        let uri = uri.strip_prefix(SITE).unwrap_or(uri);
+        self.send(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+    }
+
+    async fn post(&mut self, uri: &str, form: &[(&str, &str)]) -> Reply {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::ORIGIN, SITE)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap();
+        self.send(req).await
+    }
+
+    async fn dev_login(&mut self, email: &str, invite: &str) -> Reply {
+        self.post(
+            "/dev/login",
+            &[("email", email), ("next", ""), ("invite", invite)],
+        )
+        .await
+    }
+
+    /// Submits a form that answers with a link, and returns its secret.
+    async fn new_link(&mut self, uri: &str, form: &[(&str, &str)]) -> String {
+        let res = self.post(uri, form).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+        let (_, rest) = res.body.split_once("?t=").expect("no link");
+        rest.split('<').next().unwrap().to_string()
+    }
+
+    /// The id in the first form on the account page that posts to `action`.
+    async fn id_for(&mut self, action: &str) -> Option<String> {
+        let page = self.get("/").await.body;
+        let (_, form) = page.split_once(&format!("action=\"{action}\""))?;
+        let (_, id) = form.split_once("name=\"id\" value=\"")?;
+        Some(id.split('"').next()?.to_string())
+    }
+
+    /// Follows an app's sign-in as far as the code.
+    async fn code(&mut self) -> String {
+        let res = self.get(&authorize(CALLBACK)).await;
+        let url = Url::parse(&res.location).unwrap();
+        assert!(res.location.starts_with(CALLBACK), "{}", res.location);
+        let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query["state"], "app state&");
+        query["code"].clone()
+    }
+
+    /// Signs in to the weight app and returns the session it would hold.
+    async fn app_session(&mut self) -> String {
+        let code = self.code().await;
+        let (status, body) = redeem(self.world, "weight-token", &code, VERIFIER).await;
+        assert_eq!(status, StatusCode::OK);
+        body["token"].as_str().unwrap().to_string()
+    }
+}
+
+fn authorize(redirect_uri: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("app", "weight")
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("state", "app state&")
+        .append_pair("code_challenge", &secret::challenge(VERIFIER))
+        .finish();
+    format!("/authorize?{query}")
+}
+
+async fn redeem(w: &World, token: &str, code: &str, verifier: &str) -> (StatusCode, Value) {
+    let body = json!({"code": code, "code_verifier": verifier, "redirect_uri": CALLBACK});
+    w.api(token, "POST", "/v1/token", body).await
+}
+
+#[tokio::test]
+async fn an_invite_makes_one_account() {
+    let w = world().await;
+    let mut stranger = Browser::new(&w);
+    assert_eq!(
+        stranger.dev_login("sam@x.com", "").await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    let mut owner = w.browser("owner@x.com").await;
+    let invite = owner.new_link("/invites", &[("name", "Sam")]).await;
+    // Neither a link preview nor the owner trying it out uses it up.
+    let page = stranger.get(&format!("/invite?t={invite}")).await;
+    assert!(page.body.contains("Hi Sam"));
+    assert_eq!(
+        owner.dev_login("owner@x.com", &invite).await.status,
+        StatusCode::SEE_OTHER
+    );
+
+    assert_eq!(
+        stranger.dev_login("sam@x.com", &invite).await.status,
+        StatusCode::SEE_OTHER
+    );
+    assert!(stranger.get("/").await.body.contains("Hi Sam"));
+    assert_eq!(
+        Browser::new(&w)
+            .dev_login("alex@x.com", &invite)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let expired = owner.new_link("/invites", &[("name", "Alex")]).await;
+    w.advance(LINK_LIFE);
+    let mut alex = Browser::new(&w);
+    assert_eq!(
+        alex.dev_login("alex@x.com", &expired).await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let withdrawn = owner.new_link("/invites", &[("name", "Alex")]).await;
+    let id = owner.id_for("/invites/withdraw").await.unwrap();
+    owner.post("/invites/withdraw", &[("id", &id)]).await;
+    assert_eq!(
+        alex.dev_login("alex@x.com", &withdrawn).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn only_the_owner_manages_people() {
+    let w = world().await;
+    let mut sam = w.browser("sam@x.com").await;
+    let mut owner = w.browser("owner@x.com").await;
+    assert!(!sam.get("/").await.body.contains("owner@x.com"));
+    let id = owner.id_for("/accounts/disable").await.unwrap();
+    for (uri, form) in [
+        ("/invites", ("name", "Friend")),
+        ("/invites/withdraw", ("id", &*id)),
+        ("/accounts/disable", ("id", &*id)),
+        ("/accounts/enable", ("id", &*id)),
+    ] {
+        assert_eq!(
+            sam.post(uri, &[form]).await.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+        let status = Browser::new(&w).post(uri, &[form]).await.status;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+
+    // Disabling ends the sessions apps hold, too.
+    let session = sam.app_session().await;
+    owner.post("/accounts/disable", &[("id", &id)]).await;
+    assert_eq!(w.caller(&session).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        sam.dev_login("sam@x.com", "").await.status,
+        StatusCode::FORBIDDEN
+    );
+    owner.post("/accounts/enable", &[("id", &id)]).await;
+    assert_eq!(
+        sam.dev_login("sam@x.com", "").await.status,
+        StatusCode::SEE_OTHER
+    );
+}
+
+#[tokio::test]
+async fn an_app_signs_someone_in() {
+    let w = world().await;
+    let mut sam = w.browser("sam@x.com").await;
+    let session = sam.app_session().await;
+    let (_, me) = w.caller(&session).await;
+    assert_eq!(me["account"]["name"], "sam");
+    assert_eq!(me["owner"], false);
+    assert_eq!(me["settings"], json!({"unit": "kg"}));
+    assert_eq!(me["access"], json!([]));
+    assert!(
+        !me.to_string().contains("sam@x.com"),
+        "apps are not told the address"
+    );
+
+    // Another app cannot use it, and nor does it work as a browser's.
+    let stolen = json!({"token": session});
+    let (status, _) = w.api("warmups-token", "POST", "/v1/caller", stolen).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let mut forged = Browser::new(&w);
+    forged
+        .cookies
+        .insert("__Host-session".into(), session.clone());
+    assert!(forged.get("/").await.body.contains("Sign in with Google"));
+    // Nor a browser's as an app's.
+    let (status, _) = w.caller(&sam.cookies["__Host-session"]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Signing out here signs out of the apps.
+    sam.post("/logout", &[]).await;
+    assert_eq!(w.caller(&session).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_signed_out_visitor_is_brought_back_to_the_app() {
+    let w = world().await;
+    w.browser("sam@x.com").await;
+    let mut sam = Browser::new(&w);
+    let res = sam.get(&authorize(CALLBACK)).await;
+    assert!(
+        res.location.starts_with("/login?next=%2Fauthorize"),
+        "{}",
+        res.location
+    );
+    let next = Url::parse(SITE).unwrap().join(&res.location).unwrap();
+    let next = next.query_pairs().next().unwrap().1.into_owned();
+    let form = [("email", "sam@x.com"), ("next", &*next), ("invite", "")];
+    assert_eq!(
+        sam.post("/dev/login", &form).await.location,
+        authorize(CALLBACK)
+    );
+    sam.code().await;
+}
+
+#[tokio::test]
+async fn sessions_expire_together() {
+    let w = world().await;
+    let mut sam = w.browser("sam@x.com").await;
+    w.advance(SESSION_LIFE - 1);
+    let session = sam.app_session().await;
+    assert_eq!(w.caller(&session).await.0, StatusCode::OK);
+    w.advance(1);
+    assert_eq!(w.caller(&session).await.0, StatusCode::NOT_FOUND);
+    assert!(sam.get("/").await.body.contains("Sign in with Google"));
+}
+
+#[tokio::test]
+async fn a_code_works_once_for_the_app_that_asked() {
+    let w = world().await;
+    let mut sam = w.browser("sam@x.com").await;
+    let bad = StatusCode::BAD_REQUEST;
+
+    let code = sam.code().await;
+    assert_eq!(
+        redeem(&w, "weight-token", &code, VERIFIER).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(redeem(&w, "weight-token", &code, VERIFIER).await.0, bad);
+
+    // A failed try spends it as well.
+    let code = sam.code().await;
+    assert_eq!(redeem(&w, "weight-token", &code, "wrong").await.0, bad);
+    assert_eq!(redeem(&w, "weight-token", &code, VERIFIER).await.0, bad);
+
+    let code = sam.code().await;
+    assert_eq!(redeem(&w, "warmups-token", &code, VERIFIER).await.0, bad);
+
+    let code = sam.code().await;
+    w.advance(60);
+    assert_eq!(redeem(&w, "weight-token", &code, VERIFIER).await.0, bad);
+
+    // A return address nobody registered is never followed.
+    for uri in [
+        "https://evil.test/",
+        "https://weight.test/callback/../x",
+        "",
+    ] {
+        let res = sam.get(&authorize(uri)).await;
+        assert_eq!((res.status, res.location.as_str()), (bad, ""), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn sharing_opens_one_persons_data_until_it_is_revoked() {
+    let w = world().await;
+    let mut sam = w.browser("sam@x.com").await;
+    let mut coach = w.browser("coach@x.com").await;
+    let mut other = w.browser("other@x.com").await;
+    let (sam_app, coach_app) = (sam.app_session().await, coach.app_session().await);
+    let sam_id = w.caller(&sam_app).await.1["account"]["id"].clone();
+
+    let link = sam.new_link("/shares", &[("role", "weight/coach")]).await;
+    assert_eq!(
+        sam.post("/share", &[("t", &link)]).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let offer = coach.get(&format!("/share?t={link}")).await.body;
+    assert!(offer.contains("sam wants to share") && offer.contains("Coach (read only)"));
+    assert_eq!(
+        w.caller(&coach_app).await.1["access"],
+        json!([]),
+        "looking is not accepting"
+    );
+    assert_eq!(
+        coach.post("/share", &[("t", &link)]).await.status,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        other.post("/share", &[("t", &link)]).await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let granted = json!([{"account": {"id": sam_id, "name": "sam"}, "role": "coach", "can": ["entries:read"]}]);
+    assert_eq!(w.caller(&coach_app).await.1["access"], granted);
+    // One way only, and in that app only.
+    assert_eq!(w.caller(&sam_app).await.1["access"], json!([]));
+
+    // A role the app stops declaring opens nothing.
+    let without = json!({"label": "Weight tracker"});
+    w.api("weight-token", "PUT", "/v1/manifest", without).await;
+    assert_eq!(w.caller(&coach_app).await.1["access"], json!([]));
+    let with =
+        json!({"label": "W", "roles": {"coach": {"label": "Coach", "can": ["entries:read"]}}});
+    w.api("weight-token", "PUT", "/v1/manifest", with).await;
+
+    let id = sam.id_for("/grants/revoke").await.unwrap();
+    assert_eq!(
+        other.post("/grants/revoke", &[("id", &id)]).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        w.caller(&coach_app).await.1["access"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        coach.id_for("/grants/revoke").await.unwrap(),
+        id,
+        "the coach can leave"
+    );
+    sam.post("/grants/revoke", &[("id", &id)]).await;
+    assert_eq!(w.caller(&coach_app).await.1["access"], json!([]));
+
+    assert_eq!(
+        sam.post("/shares", &[("role", "weight/admin")])
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn settings_belong_to_one_account_in_one_app() {
+    let w = world().await;
+    let session = w.browser("sam@x.com").await.app_session().await;
+    let other = w.browser("other@x.com").await.app_session().await;
+    let put = async |token: &str, settings: Value| {
+        let body = json!({"token": session, "settings": settings});
+        w.api(token, "PUT", "/v1/settings", body).await.0
+    };
+    assert_eq!(
+        put("weight-token", json!({"unit": "lb"})).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put("weight-token", json!({"unit": "st"})).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(put("warmups-token", json!({})).await, StatusCode::NOT_FOUND);
+    assert_eq!(
+        w.caller(&session).await.1["settings"],
+        json!({"unit": "lb"})
+    );
+    assert_eq!(w.caller(&other).await.1["settings"], json!({"unit": "kg"}));
+}
+
+#[tokio::test]
+async fn the_internal_api_needs_a_token() {
+    let w = world().await;
+    for token in ["", "wrong", "backup-token"] {
+        let (status, _) = w
+            .api(token, "POST", "/v1/caller", json!({"token": "x"}))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    for (token, want) in [
+        ("weight-token", StatusCode::UNAUTHORIZED),
+        ("backup-token", StatusCode::OK),
+    ] {
+        assert_eq!(w.api(token, "GET", "/backup.db", Value::Null).await.0, want);
+    }
+    // None of it is on the public site.
+    let mut browser = Browser::new(&w);
+    for path in ["/v1/caller", "/v1/token", "/backup.db"] {
+        assert_eq!(browser.get(path).await.status, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn other_sites_cannot_post() {
+    let w = world().await;
+    let mut sam = w.browser("sam@x.com").await;
+    for (name, value) in [
+        ("sec-fetch-site", "same-site"),
+        ("sec-fetch-site", "cross-site"),
+        ("origin", "https://weight.test"),
+        ("origin", "null"),
+        ("x-neither", ""),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/logout")
+            .header(name, value)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            sam.send(req).await.status,
+            StatusCode::FORBIDDEN,
+            "{name}: {value}"
+        );
+    }
+    assert!(sam.get("/").await.body.contains("Hi sam"));
+}
+
+#[tokio::test]
+async fn names_are_escaped() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    owner.post("/name", &[("name", "<b>\"x")]).await;
+    assert!(!owner.get("/").await.body.contains("<b>"));
+}
+
+/// Google's token endpoint, vouching for whoever `code` names.
+async fn fake_google() -> Url {
+    let app = Router::new().route(
+        "/token",
+        post(|body: String| async move {
+            let form: BTreeMap<String, String> =
+                url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+            assert_eq!(form["client_secret"], "shh");
+            assert_eq!(form["redirect_uri"], format!("{SITE}/auth/google/callback"));
+            // The test puts the nonce and the challenge in the code, as Google
+            // would remember them from the first request.
+            let mut code = form["code"].split('|');
+            let mut next = || code.next().unwrap().to_string();
+            let (email, nonce, challenge) = (next(), next(), next());
+            assert_eq!(secret::challenge(&form["code_verifier"]), challenge);
+            let claims = json!({
+                "iss": "https://accounts.google.com", "aud": "client", "exp": 2_000_000_000,
+                "nonce": nonce, "sub": format!("sub-{email}"), "email": email, "email_verified": true,
+            });
+            Json(json!({"id_token": format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims.to_string()))}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url.parse().unwrap()
+}
+
+#[tokio::test]
+async fn google_signs_the_owner_in() {
+    let google = Google::new(
+        "client".into(),
+        "shh".into(),
+        format!("{SITE}/auth/google/callback"),
+    )
+    .with_token_url(fake_google().await);
+    let w = world_with(Login::Google(Box::new(google))).await;
+    let mut owner = Browser::new(&w);
+    // The development sign-in is not there.
+    assert_eq!(
+        owner.dev_login("owner@x.com", "").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let res = owner.get("/login?next=/share?t=x").await;
+    let url = Url::parse(&res.location).unwrap();
+    assert_eq!(url.host_str(), Some("accounts.google.com"));
+    let q: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(q["scope"], "openid email");
+    let callback = |email: &str, nonce: &str, state: &str| {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("code", &format!("{email}|{nonce}|{}", q["code_challenge"]))
+            .append_pair("state", state)
+            .finish();
+        format!("/auth/google/callback?{query}")
+    };
+
+    let good = callback("Owner@x.com", &q["nonce"], &q["state"]);
+    // In a browser that did not start it, or with another's state or token.
+    assert_eq!(
+        Browser::new(&w).get(&good).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let res = owner
+        .get(&callback("owner@x.com", &q["nonce"], "other"))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    let res = owner
+        .get(&callback("owner@x.com", "other", &q["state"]))
+        .await;
+    assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let res = owner
+        .get(&callback("sam@x.com", &q["nonce"], &q["state"]))
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+
+    let res = owner.get(&good).await;
+    assert_eq!(
+        (res.status, res.location.as_str()),
+        (StatusCode::SEE_OTHER, "/share?t=x")
+    );
+    assert!(owner.get("/").await.body.contains("People"));
+}

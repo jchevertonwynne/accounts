@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Development sign-in{% endblock %}
+{% block main %}
+<section>
+	<h1>Development sign-in</h1>
+	<p>This stands in for Google. It's only available on localhost.</p>
+	<form method="post" action="/dev/login" class="stack">
+		<label for="email">Email address to sign in as</label>
+		<input id="email" type="email" name="email" required autofocus>
+		<input type="hidden" name="next" value="{{ next }}">
+		<input type="hidden" name="invite" value="{{ invite }}">
+		<button>Sign in</button>
+	</form>
+</section>
+{% endblock %}

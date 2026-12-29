@@ -1,0 +1,13 @@
+{% macro items(list, action, button) -%}
+<ul>
+{%- for i in list %}
+	<li>
+		<div><strong>{{ i.title }}</strong><span>{{ i.detail }}</span></div>
+		<form method="post" action="{{ action }}">
+			<input type="hidden" name="id" value="{{ i.id }}">
+			<button class="quiet" aria-label="{{ button }}: {{ i.title }}">{{ button }}</button>
+		</form>
+	</li>
+{%- endfor %}
+</ul>
+{%- endmacro -%}

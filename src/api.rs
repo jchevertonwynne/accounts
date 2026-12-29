@@ -1,0 +1,207 @@
+//! The internal API, for apps and the backup job.
+//!
+//! It listens on a port of its own, which cloudflared has no route to and the
+//! NetworkPolicy admits only named pods to. Being let in is still not enough:
+//! an app presents its own token on every call, and sees only its own
+//! sessions, settings and grants.
+
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Extension, Json, Router};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use subtle::ConstantTimeEq as _;
+
+use crate::Server;
+use crate::apps::Manifest;
+use crate::db::Caller;
+
+/// The name of the app that is calling.
+#[derive(Clone)]
+struct Me(String);
+
+pub fn router(server: &Server) -> Router {
+    let apps = Router::new()
+        .route("/v1/manifest", put(put_manifest))
+        .route("/v1/token", post(token))
+        .route("/v1/caller", post(caller))
+        .route("/v1/settings", put(put_settings))
+        .route("/v1/sign-out", post(sign_out))
+        .layer(DefaultBodyLimit::max(64 << 10))
+        .layer(from_fn_with_state(server.clone(), authenticate));
+    homelab::http::instrument(
+        Router::new()
+            .route("/backup.db", get(backup))
+            .merge(apps)
+            .with_state(server.clone()),
+    )
+}
+
+enum Error {
+    Refused(StatusCode, String),
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Error {
+    fn from(err: anyhow::Error) -> Self {
+        Error::Internal(err)
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let (status, msg) = match self {
+            Error::Refused(status, msg) => (status, msg),
+            Error::Internal(err) => {
+                tracing::error!(error = format!("{err:#}"), "internal API");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+            }
+        };
+        (status, Json(json!({ "error": msg }))).into_response()
+    }
+}
+
+/// No such session, or none this app may know of. 404, so that an app cannot
+/// mistake it for its own token being refused, which is a 401.
+fn no_session() -> Error {
+    Error::Refused(StatusCode::NOT_FOUND, "no such session".into())
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+async fn authenticate(State(s): State<Server>, mut req: Request, next: Next) -> Response {
+    let app = bearer(req.headers()).and_then(|t| s.apps.authenticate(t));
+    let Some(app) = app else {
+        tracing::warn!("refusing a call without a known app's token");
+        return Error::Refused(StatusCode::UNAUTHORIZED, "not a known app".into()).into_response();
+    };
+    let me = Me(app.to_string());
+    req.extensions_mut().insert(me);
+    next.run(req).await
+}
+
+/// What an app calls when it starts, to say what it is.
+async fn put_manifest(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(manifest): Json<Manifest>,
+) -> Result<StatusCode, Error> {
+    manifest
+        .check()
+        .map_err(|e| Error::Refused(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
+    s.db.put_manifest(app, manifest).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Code {
+    code: String,
+    code_verifier: String,
+    redirect_uri: String,
+}
+
+/// Trades the code a browser came back with for a session, which the app
+/// keeps in a cookie of its own.
+async fn token(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(c): Json<Code>,
+) -> Result<Json<Value>, Error> {
+    let redeemed =
+        s.db.redeem_code(app, c.code, c.redirect_uri, c.code_verifier, (s.now)())
+            .await?;
+    let Some((token, caller)) = redeemed else {
+        return Err(Error::Refused(
+            StatusCode::BAD_REQUEST,
+            "that code is not valid".into(),
+        ));
+    };
+    Ok(Json(json!({ "token": token, "caller": caller })))
+}
+
+#[derive(Deserialize)]
+struct Session {
+    token: String,
+}
+
+/// Who is behind a session: the account, its settings, and whose data it may
+/// use. An app may keep the answer for a minute or so, which is then how long
+/// a revoked coach still gets in.
+async fn caller(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(session): Json<Session>,
+) -> Result<Json<Caller>, Error> {
+    let caller = s.db.caller(app, session.token, (s.now)()).await?;
+    caller.map(Json).ok_or_else(no_session)
+}
+
+#[derive(Deserialize)]
+struct Settings {
+    token: String,
+    settings: Map<String, Value>,
+}
+
+/// Replaces an account's settings for the app. It takes the session rather
+/// than an account id, so an app can only write for someone who is there.
+async fn put_settings(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(body): Json<Settings>,
+) -> Result<StatusCode, Error> {
+    let manifest = s.db.manifest(app.clone()).await?.unwrap_or_default();
+    manifest
+        .check_settings(&body.settings)
+        .map_err(|e| Error::Refused(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
+    if !s
+        .db
+        .put_settings(app, body.token, body.settings, (s.now)())
+        .await?
+    {
+        return Err(no_session());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ends the app's session. The person stays signed in here and elsewhere.
+async fn sign_out(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(session): Json<Session>,
+) -> Result<StatusCode, Error> {
+    s.db.end_app_session(app, session.token).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// For the hourly backup job, which has a token of its own. With none
+/// configured nobody gets in.
+async fn backup(State(s): State<Server>, headers: HeaderMap) -> Result<Response, Error> {
+    let known = !s.backup_token.is_empty()
+        && bearer(&headers)
+            .is_some_and(|t| bool::from(t.as_bytes().ct_eq(s.backup_token.as_bytes())));
+    if !known {
+        tracing::warn!("refusing a backup without the backup token");
+        return Err(Error::Refused(
+            StatusCode::UNAUTHORIZED,
+            "not the backup job".into(),
+        ));
+    }
+    let bytes = s.db.backup().await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/vnd.sqlite3"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
