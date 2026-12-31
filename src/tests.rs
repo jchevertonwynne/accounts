@@ -611,6 +611,26 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
     assert_eq!(w.ask(&sam_app, &coach_id, "coach", true).await, no);
 }
 
+#[tokio::test]
+async fn a_kept_stylesheet_is_checked_before_it_is_used() {
+    let w = world().await;
+    for file in ["/style.css", "/copy.js"] {
+        let ask = async |held: &str| {
+            let req = Request::builder()
+                .uri(file)
+                .header(header::IF_NONE_MATCH, held)
+                .body(Body::empty())
+                .unwrap();
+            web::router(&w.server).oneshot(req).await.unwrap()
+        };
+        let res = ask("\"old\"").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-cache");
+        let tag = res.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert_eq!(ask(&tag).await.status(), StatusCode::NOT_MODIFIED);
+    }
+}
+
 /// The ids on the page for agreeing, in order, and the page.
 async fn waiting(browser: &mut Browser<'_>) -> (Vec<String>, String) {
     let page = browser.get("/agree").await.body;

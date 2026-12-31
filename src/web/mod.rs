@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, HashSet};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Form, FromRequestParts, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use homelab::etag;
 use serde::Deserialize;
 use url::Url;
 
@@ -163,24 +164,17 @@ async fn healthz() -> impl IntoResponse {
     )
 }
 
-async fn stylesheet() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=300"),
-        ],
-        include_str!("../../static/style.css"),
-    )
+/// The two files the pages use. A browser, and Cloudflare, ask before using a
+/// copy they kept, so a new page never comes with an old stylesheet.
+async fn stylesheet(headers: HeaderMap) -> Response {
+    let file = include_bytes!("../../static/style.css");
+    etag::serve_bytes(&headers, "text/css; charset=utf-8", file, &etag::of(file))
 }
 
-async fn copy_script() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=300"),
-        ],
-        include_str!("../../static/copy.js"),
-    )
+async fn copy_script(headers: HeaderMap) -> Response {
+    let file = include_bytes!("../../static/copy.js");
+    let kind = "text/javascript; charset=utf-8";
+    etag::serve_bytes(&headers, kind, file, &etag::of(file))
 }
 
 /// Whoever is signed in, if anybody.
