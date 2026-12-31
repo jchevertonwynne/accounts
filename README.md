@@ -19,7 +19,9 @@ stays in each app, filed under the account's id.
   the other. Connecting shares nothing. After that, in each app, either can ask
   for a role, such as weight-tracker's "coach", over the other's data or for the
   other to have it over theirs, and it takes effect when the other says yes.
-  Asking and answering is in the apps. This site shows what is shared, and can
+  A link can ask for a few of these to start with, so that a coach can set up a
+  client in one go: whoever uses it is shown them all once, to agree to or not.
+  After that, asking and answering is in the apps. This site shows what is shared, and can
   end it, or the connection and everything with it.
 - **Apps declare their own roles and settings.** This service stores them and
   gives them no meaning.

@@ -1,0 +1,7 @@
+{% macro list(asks) -%}
+<ul>
+{%- for a in asks %}
+	<li><div><strong>{{ a.app }}</strong><span>{{ a.text }}</span></div></li>
+{%- endfor %}
+</ul>
+{%- endmacro -%}

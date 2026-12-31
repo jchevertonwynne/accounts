@@ -1,9 +1,15 @@
 {% extends "base.html" %}
+{% import "asks.html" as asked %}
 {% block title %}Connect{% endblock %}
 {% block main %}
 <section>
 	<h1>Connect with {{ from }}?</h1>
 	<p>You'll see each other's names, and can ask each other to share things in these apps. Connecting shares nothing by itself.</p>
+	{% if !asks.is_empty() %}
+	<h3>What {{ from }} would like</h3>
+	{% call asked::list(asks) %}{% endcall %}
+	<p>You can say yes or no to each next.</p>
+	{% endif %}
 	<form method="post" action="/connect">
 		<input type="hidden" name="t" value="{{ token }}">
 		<div class="row"><button>Connect</button><a class="button quiet" href="/">Not now</a></div>

@@ -611,6 +611,105 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
     assert_eq!(w.ask(&sam_app, &coach_id, "coach", true).await, no);
 }
 
+/// The ids on the page for agreeing, in order, and the page.
+async fn waiting(browser: &mut Browser<'_>) -> (Vec<String>, String) {
+    let page = browser.get("/agree").await.body;
+    let ids = page
+        .split("name=\"shown\" value=\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap().to_string())
+        .collect();
+    (ids, page)
+}
+
+#[tokio::test]
+async fn a_link_can_ask_for_roles_to_start_with() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let owner_app = owner.app_session().await;
+    let access = async |session: &str| w.caller(session).await.1["access"].clone();
+
+    // Only what an app declares, and only as the forms offer it.
+    let form = owner.get("/invites/new").await.body;
+    assert!(form.contains("name=\"me.weight\"") && form.contains(">Coach (read only)<"));
+    assert!(!form.contains("me.warmups"), "it has no roles");
+    for field in ["me.weight", "them.nowhere"] {
+        let bad = [("name", "Sam"), (field, "admin")];
+        let status = owner.post("/invites", &bad).await.status;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+    }
+
+    let ask = [
+        ("name", "Sam"),
+        ("me.weight", "coach"),
+        ("them.weight", "viewer"),
+    ];
+    let link = owner.new_link("/invites", &ask).await;
+    let mut sam = Browser::new(&w);
+    let page = sam.get(&format!("/invite?t={link}")).await.body;
+    assert!(page.contains("owner would be your Coach (read only)"));
+    assert!(page.contains("d be owner"));
+    assert_eq!(sam.dev_login("sam@x.com", &link).await.location, "/agree");
+    let sam_app = sam.app_session().await;
+
+    // Joining is not agreeing.
+    assert_eq!(access(&owner_app).await, json!([]));
+    assert_eq!(access(&sam_app).await, json!([]));
+    assert_eq!(
+        w.sharing(&sam_app).await.len(),
+        2,
+        "it waits in the app too"
+    );
+    let (ids, page) = waiting(&mut sam).await;
+    assert_eq!(ids.len(), 2);
+    let coach = ids
+        .iter()
+        .find(|id| {
+            let (_, line) = page.rsplit_once(&format!("value=\"{id}\"")).unwrap();
+            line.split("</label>").next().unwrap().contains("Coach")
+        })
+        .unwrap();
+    // Not somebody else's to answer, the one who asked included.
+    let mut other = w.browser("other@x.com").await;
+    for browser in [&mut other, &mut owner] {
+        browser
+            .post("/agree", &[("shown", coach), ("yes", coach)])
+            .await;
+        assert_eq!(browser.get("/agree").await.location, "/");
+    }
+    assert_eq!(access(&owner_app).await, json!([]));
+
+    // One yes, one no. What was not on the page is not answered.
+    sam.post("/agree", &[("yes", coach)]).await;
+    assert_eq!(waiting(&mut sam).await.0.len(), 2);
+    let answer = [("shown", &*ids[0]), ("shown", &*ids[1]), ("yes", coach)];
+    assert_eq!(sam.post("/agree", &answer).await.location, "/");
+    assert_eq!(access(&owner_app).await[0]["role"], "coach");
+    assert_eq!(access(&sam_app).await, json!([]));
+    assert_eq!(
+        w.sharing(&sam_app).await.len(),
+        1,
+        "the no is not left waiting"
+    );
+
+    // Between two who have accounts. One that asks for nothing goes home.
+    let link = sam.new_link("/links", &[("me.weight", "viewer")]).await;
+    let page = other.get(&format!("/connect?t={link}")).await.body;
+    assert!(page.contains("Sam would be your Viewer"));
+    let res = other.post("/connect", &[("t", &link)]).await;
+    assert_eq!(res.location, "/agree");
+    let (ids, _) = waiting(&mut other).await;
+    assert_eq!(ids.len(), 1);
+    other
+        .post("/agree", &[("shown", &ids[0]), ("yes", &ids[0])])
+        .await;
+    assert_eq!(access(&sam_app).await[0]["role"], "viewer");
+    // Again, for what they have: nothing to ask.
+    let link = sam.new_link("/links", &[("me.weight", "viewer")]).await;
+    other.post("/connect", &[("t", &link)]).await;
+    assert_eq!(other.get("/agree").await.location, "/");
+}
+
 #[tokio::test]
 async fn a_deleted_account_is_gone_and_the_apps_are_told() {
     let w = world().await;

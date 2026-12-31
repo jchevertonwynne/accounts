@@ -8,7 +8,7 @@ use homelab::trace::{OpenTelemetrySpanExt as _, Status};
 use r2d2_sqlite::SqliteConnectionManager;
 use r2d2_sqlite::rusqlite::{self, Connection, OptionalExtension as _, Row, Transaction, params};
 use rusqlite_migration::{M, Migrations};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::Instrument as _;
 
@@ -164,9 +164,20 @@ CREATE INDEX idx_requests_subject ON requests (subject);
 CREATE INDEX idx_requests_grantee ON requests (grantee);
 ";
 
+/// What a link asks of whoever uses it, besides connecting: [`Offer`]s, in JSON.
+const OFFERS: &str = "
+ALTER TABLE invites ADD COLUMN offers TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE links ADD COLUMN offers TEXT NOT NULL DEFAULT '[]';
+";
+
 /// A step that has shipped is never edited; a change is a new one at the end.
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(SCHEMA), M::up(DELETED), M::up(CONNECTIONS)])
+    Migrations::new(vec![
+        M::up(SCHEMA),
+        M::up(DELETED),
+        M::up(CONNECTIONS),
+        M::up(OFFERS),
+    ])
 }
 
 const MINUTE: i64 = 60;
@@ -207,11 +218,36 @@ pub enum SignIn {
     Disabled,
 }
 
+/// A role a link will ask for once it is used, seen from whoever made it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    pub app: String,
+    pub role: String,
+    /// Whether it is over the data of whoever made the link.
+    pub give: bool,
+}
+
+/// One that somebody has asked for, seen from whoever is to answer.
+#[derive(Debug, PartialEq)]
+pub struct Waiting {
+    pub id: String,
+    pub from: Person,
+    pub offer: Offer,
+}
+
+fn offers(r: &Row) -> rusqlite::Result<Vec<Offer>> {
+    let json: String = r.get("offers")?;
+    serde_json::from_str(&json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
 /// An unused invite.
 #[derive(Debug, PartialEq)]
 pub struct Invite {
     pub id: String,
     pub name: String,
+    pub offers: Vec<Offer>,
     pub expires_at: i64,
 }
 
@@ -576,21 +612,42 @@ impl Db {
     }
 
     /// Returns the secret for the link.
-    pub async fn create_invite(&self, name: String, now: i64) -> Result<String> {
+    pub async fn create_invite(
+        &self,
+        name: String,
+        offers: Vec<Offer>,
+        now: i64,
+    ) -> Result<String> {
         self.run("db.CreateInvite", move |c| {
             let token = secret::token();
             c.execute(
-                "INSERT INTO invites (id, token_hash, name, expires_at) VALUES (?, ?, ?, ?)",
-                params![secret::id(), secret::hash(&token), name, now + LINK_LIFE],
+                "INSERT INTO invites (id, token_hash, name, offers, expires_at)
+                 VALUES (?, ?, ?, ?, ?)",
+                params![
+                    secret::id(),
+                    secret::hash(&token),
+                    name,
+                    serde_json::to_string(&offers)?,
+                    now + LINK_LIFE
+                ],
             )?;
             Ok(token)
         })
         .await
     }
 
-    pub async fn invite(&self, token: String, now: i64) -> Result<Option<Invite>> {
-        self.run("db.GetInvite", move |c| Ok(find_invite(c, &token, now)?))
-            .await
+    /// An invite, and the name of the owner, whose they all are.
+    pub async fn invite(&self, token: String, now: i64) -> Result<Option<(Invite, String)>> {
+        self.run("db.GetInvite", move |c| {
+            let Some(invite) = find_invite(c, &token, now)? else {
+                return Ok(None);
+            };
+            let owner = c.query_row("SELECT name FROM accounts WHERE owner = 1", [], |r| {
+                r.get(0)
+            })?;
+            Ok(Some((invite, owner)))
+        })
+        .await
     }
 
     pub async fn withdraw_invite(&self, id: String) -> Result<bool> {
@@ -602,29 +659,42 @@ impl Db {
 
     /// Returns the secret for a link that connects `account` with whoever uses
     /// it.
-    pub async fn create_link(&self, account: String, now: i64) -> Result<String> {
+    pub async fn create_link(
+        &self,
+        account: String,
+        offers: Vec<Offer>,
+        now: i64,
+    ) -> Result<String> {
         self.run("db.CreateLink", move |c| {
             let token = secret::token();
             c.execute(
-                "INSERT INTO links (id, token_hash, account_id, expires_at) VALUES (?, ?, ?, ?)",
-                params![secret::id(), secret::hash(&token), account, now + LINK_LIFE],
+                "INSERT INTO links (id, token_hash, account_id, offers, expires_at)
+                 VALUES (?, ?, ?, ?, ?)",
+                params![
+                    secret::id(),
+                    secret::hash(&token),
+                    account,
+                    serde_json::to_string(&offers)?,
+                    now + LINK_LIFE
+                ],
             )?;
             Ok(token)
         })
         .await
     }
 
-    /// Whose link it is.
-    pub async fn link(&self, token: String, now: i64) -> Result<Option<Person>> {
+    /// Whose link it is, and what it will ask for.
+    pub async fn link(&self, token: String, now: i64) -> Result<Option<(Person, Vec<Offer>)>> {
         self.run("db.GetLink", move |c| Ok(find_link(c, &token, now)?))
             .await
     }
 
-    /// Uses up a link. False if it is not one `account` can use, which
+    /// Uses up a link, and asks what it was to ask. False if it is not one `account` can use, which
     /// includes their own.
     pub async fn accept_link(&self, token: String, account: String, now: i64) -> Result<bool> {
         self.run("db.AcceptLink", move |c| {
-            let Some(from) = find_link(c, &token, now)?.filter(|p| p.id != account) else {
+            let Some((from, offers)) = find_link(c, &token, now)?.filter(|(p, _)| p.id != account)
+            else {
                 return Ok(false);
             };
             c.execute(
@@ -632,6 +702,7 @@ impl Db {
                 [secret::hash(&token)],
             )?;
             connect(c, &from.id, &account, now)?;
+            request_all(c, offers, &from.id, &account, now)?;
             Ok(true)
         })
         .await
@@ -681,31 +752,58 @@ impl Db {
             if !connected {
                 return Ok(Asked::Strangers);
             }
-            let already: bool = c.query_row(
-                "SELECT EXISTS (
-                     SELECT 1 FROM grants
-                     WHERE app = ?1 AND subject = ?2 AND grantee = ?3 AND role = ?4
-                     UNION ALL
-                     SELECT 1 FROM requests
-                     WHERE app = ?1 AND subject = ?2 AND grantee = ?3 AND role = ?4)",
-                [&g.app, &g.subject, &g.grantee, &g.role],
-                |r| r.get(0),
-            )?;
-            if already {
-                return Ok(Asked::Already);
+            Ok(match request(c, &g, &asker, now)? {
+                true => Asked::Sent,
+                false => Asked::Already,
+            })
+        })
+        .await
+    }
+
+    /// What others have asked `account` for, in every app.
+    pub async fn waiting(&self, account: String) -> Result<Vec<Waiting>> {
+        self.run("db.ListWaiting", move |c| {
+            Ok(c.prepare(
+                "SELECT r.id AS rid, r.app, r.role, r.subject <> ?1 AS give, x.id, x.name
+                 FROM requests r JOIN accounts x ON x.id = r.asker
+                 WHERE (r.subject = ?1 OR r.grantee = ?1) AND r.asker <> ?1
+                   AND x.disabled_at IS NULL
+                 ORDER BY x.name COLLATE NOCASE, x.id, r.app, give",
+            )?
+            .query_map([&account], |r| {
+                Ok(Waiting {
+                    id: r.get("rid")?,
+                    from: person(r)?,
+                    offer: Offer {
+                        app: r.get("app")?,
+                        role: r.get("role")?,
+                        give: r.get("give")?,
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    /// Answers several requests at once, each an id and whether it is a yes.
+    /// One that has gone since is passed over.
+    pub async fn answer(
+        &self,
+        answers: Vec<(String, bool)>,
+        account: String,
+        now: i64,
+    ) -> Result<()> {
+        self.run("db.AnswerRequests", move |c| {
+            for (id, yes) in answers {
+                let Some(g) = take_request(c, &id, &account, None)? else {
+                    continue;
+                };
+                if yes {
+                    give(c, g, now)?;
+                }
             }
-            // A new row, not a changed one: someone agreeing to the page they
-            // have open must not agree to a role swapped in since.
-            c.execute(
-                "DELETE FROM requests WHERE app = ? AND subject = ? AND grantee = ?",
-                [&g.app, &g.subject, &g.grantee],
-            )?;
-            c.execute(
-                "INSERT INTO requests (id, app, subject, grantee, role, asker, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![secret::id(), g.app, g.subject, g.grantee, g.role, asker, now],
-            )?;
-            Ok(Asked::Sent)
+            Ok(())
         })
         .await
     }
@@ -713,25 +811,10 @@ impl Db {
     /// Agrees to a request in `app`. Only whoever was asked can.
     pub async fn accept(&self, app: String, id: String, account: String, now: i64) -> Result<bool> {
         self.run("db.AcceptRequest", move |c| {
-            let asked = c
-                .query_row(
-                    "DELETE FROM requests
-                     WHERE id = ?1 AND app = ?3 AND asker <> ?2 AND (subject = ?2 OR grantee = ?2)
-                     RETURNING *",
-                    [id, account, app],
-                    grant,
-                )
-                .optional()?;
-            let Some(g) = asked else {
+            let Some(g) = take_request(c, &id, &account, Some(&app))? else {
                 return Ok(false);
             };
-            // One role per person per app: the newest is what they last meant.
-            c.execute(
-                "INSERT INTO grants (id, app, subject, grantee, role, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (app, subject, grantee) DO UPDATE SET role = excluded.role",
-                params![secret::id(), g.app, g.subject, g.grantee, g.role, now],
-            )?;
+            give(c, g, now)?;
             Ok(true)
         })
         .await
@@ -1071,6 +1154,7 @@ fn invite(r: &Row) -> rusqlite::Result<Invite> {
     Ok(Invite {
         id: r.get("id")?,
         name: r.get("name")?,
+        offers: offers(r)?,
         expires_at: r.get("expires_at")?,
     })
 }
@@ -1102,7 +1186,96 @@ fn accept_invite(
     )?;
     let owner: String = c.query_row("SELECT id FROM accounts WHERE owner = 1", [], |r| r.get(0))?;
     connect(c, &owner, &id, now)?;
+    request_all(c, invite.offers, &owner, &id, now)?;
     Ok(Some(id))
+}
+
+/// Removes a request that was `account`'s to answer.
+fn take_request(
+    c: &Connection,
+    id: &str,
+    account: &str,
+    app: Option<&str>,
+) -> rusqlite::Result<Option<Grant>> {
+    c.query_row(
+        "DELETE FROM requests
+         WHERE id = ?1 AND (?3 IS NULL OR app = ?3)
+           AND asker <> ?2 AND (subject = ?2 OR grantee = ?2)
+         RETURNING *",
+        params![id, account, app],
+        grant,
+    )
+    .optional()
+}
+
+/// One role per person per app: the newest is what they last meant.
+fn give(c: &Connection, g: Grant, now: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO grants (id, app, subject, grantee, role, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (app, subject, grantee) DO UPDATE SET role = excluded.role",
+        params![secret::id(), g.app, g.subject, g.grantee, g.role, now],
+    )?;
+    Ok(())
+}
+
+/// Asks for `g`, unless they have just that or it is waiting for an answer.
+fn request(c: &Connection, g: &Grant, asker: &str, now: i64) -> rusqlite::Result<bool> {
+    let already: bool = c.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM grants
+             WHERE app = ?1 AND subject = ?2 AND grantee = ?3 AND role = ?4
+             UNION ALL
+             SELECT 1 FROM requests
+             WHERE app = ?1 AND subject = ?2 AND grantee = ?3 AND role = ?4)",
+        [&g.app, &g.subject, &g.grantee, &g.role],
+        |r| r.get(0),
+    )?;
+    if already {
+        return Ok(false);
+    }
+    // A new row, not a changed one: someone agreeing to the page they
+    // have open must not agree to a role swapped in since.
+    c.execute(
+        "DELETE FROM requests WHERE app = ? AND subject = ? AND grantee = ?",
+        [&g.app, &g.subject, &g.grantee],
+    )?;
+    c.execute(
+        "INSERT INTO requests (id, app, subject, grantee, role, asker, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            secret::id(),
+            g.app,
+            g.subject,
+            g.grantee,
+            g.role,
+            asker,
+            now
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Asks `to` for everything a link of `from`'s was to ask for.
+fn request_all(
+    c: &Connection,
+    offers: Vec<Offer>,
+    from: &str,
+    to: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    for Offer { app, role, give } in offers {
+        let (subject, grantee) = if give { (from, to) } else { (to, from) };
+        let g = Grant {
+            id: String::new(),
+            app,
+            role,
+            subject: subject.into(),
+            grantee: grantee.into(),
+        };
+        request(c, &g, from, now)?;
+    }
+    Ok(())
 }
 
 /// Everyone connected with account ?1.
@@ -1120,12 +1293,16 @@ fn connect(c: &Connection, one: &str, other: &str, now: i64) -> rusqlite::Result
     Ok(())
 }
 
-fn find_link(c: &Connection, token: &str, now: i64) -> rusqlite::Result<Option<Person>> {
+fn find_link(
+    c: &Connection,
+    token: &str,
+    now: i64,
+) -> rusqlite::Result<Option<(Person, Vec<Offer>)>> {
     c.query_row(
-        "SELECT a.id, a.name FROM links l JOIN accounts a ON a.id = l.account_id
+        "SELECT a.id, a.name, l.offers FROM links l JOIN accounts a ON a.id = l.account_id
          WHERE l.token_hash = ? AND l.expires_at > ? AND a.disabled_at IS NULL",
         params![secret::hash(token), now],
-        person,
+        |r| Ok((person(r)?, offers(r)?)),
     )
     .optional()
 }

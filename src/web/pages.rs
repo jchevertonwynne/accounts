@@ -7,7 +7,7 @@ use axum::response::Html;
 
 use crate::Server;
 use crate::apps::Manifest;
-use crate::db::{Account, Grant, Overview};
+use crate::db::{Account, Grant, Offer, Overview, Waiting};
 
 macro_rules! page {
     ($($name:ident)*) => {$(
@@ -18,7 +18,7 @@ macro_rules! page {
         }
     )*};
 }
-page!(Delete Welcome Message Invited NewLink Connect Person DevLogin Home);
+page!(Delete Welcome Message Invited NewLink MakeLink Agree Connect Person DevLogin Home);
 
 #[derive(Template)]
 #[template(path = "welcome.html")]
@@ -34,7 +34,9 @@ pub struct Message {
 #[derive(Template)]
 #[template(path = "invited.html")]
 pub struct Invited {
+    pub from: String,
     pub name: String,
+    pub asks: Vec<Ask>,
     pub token: String,
 }
 
@@ -49,6 +51,7 @@ pub struct NewLink {
 #[derive(Template)]
 #[template(path = "connect.html")]
 pub struct Connect {
+    pub asks: Vec<Ask>,
     pub from: String,
     pub token: String,
 }
@@ -91,13 +94,94 @@ type Manifests = BTreeMap<String, Manifest>;
 
 /// "Weight tracker" and "Coach (read only)". An app or role that has since gone
 /// is still named, by its bare name, so that it can still be ended.
-fn labels(manifests: &Manifests, g: &Grant) -> (String, String) {
-    let manifest = manifests.get(&g.app);
-    let app = manifest.map_or(&g.app, |m| &m.label);
+fn labels(manifests: &Manifests, app: &String, role: &String) -> (String, String) {
+    let manifest = manifests.get(app);
     let role = manifest
-        .and_then(|m| m.roles.get(&g.role))
-        .map_or(&g.role, |r| &r.label);
+        .and_then(|m| m.roles.get(role))
+        .map_or(role, |r| &r.label);
+    let app = manifest.map_or(app, |m| &m.label);
     (app.clone(), role.clone())
+}
+
+/// A role someone would like, to whoever is being asked.
+pub struct Ask {
+    pub id: String,
+    pub app: String,
+    pub text: String,
+}
+
+fn ask(id: String, from: &str, offer: &Offer, manifests: &Manifests) -> Ask {
+    let (app, role) = labels(manifests, &offer.app, &offer.role);
+    Ask {
+        id,
+        app,
+        text: match offer.give {
+            true => format!("You'd be {from}'s {role}"),
+            false => format!("{from} would be your {role}"),
+        },
+    }
+}
+
+/// What a link will ask for, to someone deciding whether to use it.
+pub fn asks(from: &str, offers: &[Offer], manifests: &Manifests) -> Vec<Ask> {
+    offers
+        .iter()
+        .map(|o| ask(String::new(), from, o, manifests))
+        .collect()
+}
+
+#[derive(Template)]
+#[template(path = "agree.html")]
+pub struct Agree {
+    asks: Vec<Ask>,
+}
+
+impl Agree {
+    pub fn new(waiting: Vec<Waiting>, manifests: &Manifests) -> Agree {
+        Agree {
+            asks: waiting
+                .into_iter()
+                .map(|w| ask(w.id, &w.from.name, &w.offer, manifests))
+                .collect(),
+        }
+    }
+}
+
+pub struct Choice {
+    app: String,
+    label: String,
+    /// Name and label.
+    roles: Vec<(String, String)>,
+}
+
+#[derive(Template)]
+#[template(path = "make_link.html")]
+pub struct MakeLink {
+    /// For a new account, rather than to someone who has one.
+    invite: bool,
+    choices: Vec<Choice>,
+}
+
+impl MakeLink {
+    pub fn new(invite: bool, manifests: &Manifests) -> MakeLink {
+        let choice = |(app, m): (&String, &Manifest)| Choice {
+            app: app.clone(),
+            label: m.label.clone(),
+            roles: m
+                .roles
+                .iter()
+                .map(|(name, r)| (name.clone(), r.label.clone()))
+                .collect(),
+        };
+        MakeLink {
+            invite,
+            choices: manifests
+                .iter()
+                .filter(|(_, m)| !m.roles.is_empty())
+                .map(choice)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Template)]
@@ -129,7 +213,7 @@ impl Home {
                     .grants
                     .iter()
                     .filter_map(|g| {
-                        let (app, role) = labels(manifests, g);
+                        let (app, role) = labels(manifests, &g.app, &g.role);
                         if g.grantee == p.id {
                             Some(format!("{app}: your {role}"))
                         } else if g.subject == p.id {
@@ -190,7 +274,7 @@ impl Person {
     pub fn new(id: &str, o: Overview, manifests: &Manifests) -> Option<Person> {
         let person = o.people.into_iter().find(|p| p.id == id)?;
         let item = |g: &Grant| {
-            let (title, detail) = labels(manifests, g);
+            let (title, detail) = labels(manifests, &g.app, &g.role);
             Item {
                 id: g.id.clone(),
                 title,

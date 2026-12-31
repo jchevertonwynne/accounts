@@ -9,7 +9,7 @@ mod cookies;
 mod pages;
 mod signin;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Form, FromRequestParts, Query, Request, State};
@@ -22,7 +22,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::apps::Manifest;
-use crate::db::Account;
+use crate::db::{Account, Offer};
 use crate::{Login, Server};
 
 pub fn router(server: &Server) -> Router {
@@ -38,13 +38,16 @@ pub fn router(server: &Server) -> Router {
         .route("/authorize", get(authorize))
         .route("/name", post(rename))
         .route("/invite", get(show_invite))
+        .route("/invites/new", get(new_invite))
         .route("/invites", post(create_invite))
         .route("/invites/withdraw", post(withdraw_invite))
         .route("/accounts/delete", get(show_delete).post(delete))
         .route("/accounts/disable", post(disable))
         .route("/accounts/enable", post(enable))
         .route("/connect", get(show_connect).post(accept_connect))
+        .route("/links/new", get(new_link))
         .route("/links", post(create_link))
+        .route("/agree", get(show_agree).post(agree))
         .route("/links/withdraw", post(withdraw_link))
         .route("/person", get(show_person))
         .route("/person/disconnect", post(disconnect))
@@ -229,6 +232,7 @@ type Page = Result<Html<String>, Error>;
 type Done = Result<Redirect, Error>;
 
 const HOME: &str = "/";
+const AGREE: &str = "/agree";
 
 #[derive(Deserialize)]
 struct Link {
@@ -373,20 +377,63 @@ async fn show_invite(
              Send it to whoever it's for.",
         ));
     }
-    let Some(invite) = s.db.invite(link.t.clone(), (s.now)()).await? else {
+    let Some((invite, from)) = s.db.invite(link.t.clone(), (s.now)()).await? else {
         return Err(Error::Bad(signin::BAD_INVITE));
     };
     Ok(pages::Invited {
         name: invite.name,
+        asks: pages::asks(&from, &invite.offers, &manifests(&s).await?),
+        from,
         token: link.t,
     }
     .page())
 }
 
+/// What the forms that make a link say it should ask for: a select for each
+/// app and way round, `me.<app>` being the role its maker would have and
+/// `them.<app>` the other's, empty for none.
+fn chosen(
+    form: &BTreeMap<String, String>,
+    manifests: &BTreeMap<String, Manifest>,
+) -> Result<Vec<Offer>, Error> {
+    let mut offers = Vec::new();
+    for (name, role) in form.iter().filter(|(_, role)| !role.is_empty()) {
+        let (app, give) = match name.split_once('.') {
+            Some(("me", app)) => (app, false),
+            Some(("them", app)) => (app, true),
+            _ => continue,
+        };
+        if !manifests
+            .get(app)
+            .is_some_and(|m| m.roles.contains_key(role))
+        {
+            return Err(Error::Bad("One of those roles isn't there any more."));
+        }
+        offers.push(Offer {
+            app: app.into(),
+            role: role.clone(),
+            give,
+        });
+    }
+    Ok(offers)
+}
+
+async fn new_invite(State(s): State<Server>, _: Owner) -> Page {
+    Ok(pages::MakeLink::new(true, &manifests(&s).await?).page())
+}
+
+async fn new_link(State(s): State<Server>, _: User) -> Page {
+    Ok(pages::MakeLink::new(false, &manifests(&s).await?).page())
+}
+
+type Fields = BTreeMap<String, String>;
+
 /// The link is shown once, on this page: only its hash is kept.
-async fn create_invite(State(s): State<Server>, _: Owner, Form(name): Form<Name>) -> Page {
-    let name = name.check()?;
-    let token = s.db.create_invite(name.clone(), (s.now)()).await?;
+async fn create_invite(State(s): State<Server>, _: Owner, Form(mut form): Form<Fields>) -> Page {
+    let name = form.remove("name").unwrap_or_default();
+    let name = Name { name }.check()?;
+    let offers = chosen(&form, &manifests(&s).await?)?;
+    let token = s.db.create_invite(name.clone(), offers, (s.now)()).await?;
     Ok(pages::NewLink {
         title: "Invite ready",
         text: format!("Send this link to {name}. They'll sign in with Google to get an account."),
@@ -475,14 +522,15 @@ async fn delete(
     Ok(cookies::clear_session(&s, page))
 }
 
-/// The only thing a link between people is for. What they then share, they ask
-/// for and agree to in each app, through the internal API.
-async fn create_link(State(s): State<Server>, User(user): User) -> Page {
-    let token = s.db.create_link(user.id, (s.now)()).await?;
+/// Connects two people. It can ask for a few roles to start with; after that,
+/// they ask for them and agree in each app, through the internal API.
+async fn create_link(State(s): State<Server>, User(user): User, Form(form): Form<Fields>) -> Page {
+    let offers = chosen(&form, &manifests(&s).await?)?;
+    let token = s.db.create_link(user.id, offers, (s.now)()).await?;
     Ok(pages::NewLink {
         title: "Link ready",
-        text: "Send this to someone who has an account here. It connects the two of you, and \
-               shares nothing by itself."
+        text: "Send this to someone who has an account here. It connects the two of you. \
+               Nothing is shared until they agree to it."
             .into(),
         link: s.link("/connect", &token),
     }
@@ -500,7 +548,7 @@ async fn show_connect(
     let Some(user) = user else {
         return Ok(signin::login_then(&parts.uri.to_string()).into_response());
     };
-    let Some(from) = s.db.link(link.t.clone(), (s.now)()).await? else {
+    let Some((from, offers)) = s.db.link(link.t.clone(), (s.now)()).await? else {
         return Err(Error::Bad(BAD_LINK));
     };
     if from.id == user.id {
@@ -509,6 +557,7 @@ async fn show_connect(
         ));
     }
     Ok(pages::Connect {
+        asks: pages::asks(&from.name, &offers, &manifests(&s).await?),
         from: from.name,
         token: link.t,
     }
@@ -518,9 +567,44 @@ async fn show_connect(
 
 async fn accept_connect(State(s): State<Server>, User(user): User, Form(link): Form<Link>) -> Done {
     match s.db.accept_link(link.t, user.id, (s.now)()).await? {
-        true => Ok(Redirect::to(HOME)),
+        true => Ok(Redirect::to(AGREE)),
         false => Err(Error::Bad(BAD_LINK)),
     }
+}
+
+/// Where using a link ends: what it asked for, and anything else waiting, to
+/// say yes or no to in one go. Left alone, it waits in the apps.
+async fn show_agree(State(s): State<Server>, User(user): User) -> Result<Response, Error> {
+    let waiting = s.db.waiting(user.id).await?;
+    if waiting.is_empty() {
+        return Ok(Redirect::to(HOME).into_response());
+    }
+    Ok(pages::Agree::new(waiting, &manifests(&s).await?)
+        .page()
+        .into_response())
+}
+
+/// `shown` is every request that was on the page and `yes` those left ticked,
+/// so one that arrived since is not refused unseen.
+async fn agree(
+    State(s): State<Server>,
+    User(user): User,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Done {
+    let ids = |field: &str| {
+        let of = |(k, id): &(String, String)| (k == field).then(|| id.clone());
+        form.iter().filter_map(of).collect::<Vec<_>>()
+    };
+    let yes: HashSet<String> = ids("yes").into_iter().collect();
+    let answers = ids("shown")
+        .into_iter()
+        .map(|id| {
+            let yes = yes.contains(&id);
+            (id, yes)
+        })
+        .collect();
+    s.db.answer(answers, user.id, (s.now)()).await?;
+    Ok(Redirect::to(HOME))
 }
 
 async fn withdraw_link(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {

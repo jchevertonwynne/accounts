@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Sharing{% endblock %}
+{% block main %}
+<section>
+	<h1>Agree to share?</h1>
+	<p>Untick anything you don't want. You can stop any of it later.</p>
+	<form method="post" action="/agree">
+		{%- for a in asks %}
+		<label class="tick">
+			<input type="hidden" name="shown" value="{{ a.id }}">
+			<input type="checkbox" name="yes" value="{{ a.id }}" checked autocomplete="off">
+			<span><strong>{{ a.app }}</strong>{{ a.text }}</span>
+		</label>
+		{%- endfor %}
+		<div class="row actions"><button>Agree</button><a class="button quiet" href="/">Decide later</a></div>
+	</form>
+	<p class="after">If you decide later, you'll be asked in each app.</p>
+</section>
+{% endblock %}

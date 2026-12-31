@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}{% if invite %}Invite someone{% else %}Connect with someone{% endif %}{% endblock %}
+{% block main %}
+<section>
+	<h1>{% if invite %}Invite someone new{% else %}Connect with someone{% endif %}</h1>
+	<p>{% if invite %}For someone without an account yet.{% else %}For someone who already has an account.{% endif %} You'll get a link to send them.</p>
+	<form method="post" action="{% if invite %}/invites{% else %}/links{% endif %}" class="stack">
+		{% if invite %}
+		<label for="name">Their name</label>
+		<input id="name" name="name" maxlength="40" required autocomplete="off">
+		{% endif %}
+		{% if !choices.is_empty() %}
+		<fieldset>
+			<legend>What you'd be for them</legend>
+			{%- for c in choices %}
+			<label class="pick"><span>{{ c.label }}</span>
+				<select name="me.{{ c.app }}"><option value="">Nothing</option>{% for (role, label) in c.roles %}<option value="{{ role }}">{{ label }}</option>{% endfor %}</select></label>
+			{%- endfor %}
+		</fieldset>
+		<fieldset>
+			<legend>What they'd be for you</legend>
+			{%- for c in choices %}
+			<label class="pick"><span>{{ c.label }}</span>
+				<select name="them.{{ c.app }}"><option value="">Nothing</option>{% for (role, label) in c.roles %}<option value="{{ role }}">{{ label }}</option>{% endfor %}</select></label>
+			{%- endfor %}
+		</fieldset>
+		<p class="after">They're asked to agree when they join. You can both change it later, in each app.</p>
+		{% endif %}
+		<div class="row actions"><button>Create link</button><a class="button quiet" href="/">Cancel</a></div>
+	</form>
+</section>
+{% endblock %}

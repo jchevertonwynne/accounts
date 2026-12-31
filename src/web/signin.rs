@@ -8,7 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
-use super::{Error, HOME, cookies, pages};
+use super::{AGREE, Error, HOME, cookies, pages};
 use crate::db::SignIn;
 use crate::google::Identity;
 use crate::{Login, Server, secret};
@@ -134,12 +134,13 @@ async fn finish(
     purpose: Purpose,
 ) -> Result<Response, Error> {
     let invite = Some(purpose.invite).filter(|i| !i.is_empty());
+    // An invite can come with things to agree to; that page goes on home if not.
+    let next = match invite {
+        Some(_) => AGREE,
+        None => local(&purpose.next),
+    };
     match s.db.sign_in(provider, who, invite, (s.now)()).await? {
-        SignIn::Ok(token) => Ok(cookies::set_session(
-            s,
-            &token,
-            Redirect::to(local(&purpose.next)),
-        )),
+        SignIn::Ok(token) => Ok(cookies::set_session(s, &token, Redirect::to(next))),
         SignIn::NoAccount => Err(Error::Forbidden(
             "There's no account for that Google login, and accounts are by \
              invitation. If you have an invite, open its link and sign in from there.",

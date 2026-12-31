@@ -35,7 +35,7 @@
 	<h3>Links you've made</h3>
 	{% call list::items(links, "/links/withdraw", "Withdraw") %}{% endcall %}
 	{% endif %}
-	<form method="post" action="/links" class="stack"><button class="quiet">Connect with someone new</button></form>
+	<p class="after"><a class="button quiet" href="/links/new">Connect with someone</a></p>
 </section>
 {% if user.owner %}
 <section>
@@ -58,10 +58,7 @@
 	<h3>Invites</h3>
 	{% call list::items(invites, "/invites/withdraw", "Withdraw") %}{% endcall %}
 	{% endif %}
-	<form method="post" action="/invites" class="stack">
-		<label for="invite">Invite someone, by name</label>
-		<div class="row"><input id="invite" name="name" maxlength="40" required><button>Create link</button></div>
-	</form>
+	<p class="after"><a class="button quiet" href="/invites/new">Invite someone new</a></p>
 </section>
 {% endif %}
 <section>
