@@ -29,6 +29,7 @@ pub fn router(server: &Server) -> Router {
         .route("/v1/token", post(token))
         .route("/v1/caller", post(caller))
         .route("/v1/allows", post(allows))
+        .route("/v1/deleted", get(deleted))
         .route("/v1/settings", put(put_settings))
         .route("/v1/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(64 << 10))
@@ -162,6 +163,13 @@ async fn allows(
 ) -> Result<Json<Value>, Error> {
     let allowed = s.db.allows(app, q.account, q.permission, q.owner).await?;
     Ok(Json(json!({ "allowed": allowed })))
+}
+
+/// Every account that has been deleted, whose data an app must delete too. The
+/// whole list every time, rather than what is new: an app that was down, or
+/// has been restored from a backup, then puts itself right.
+async fn deleted(State(s): State<Server>) -> Result<Json<Value>, Error> {
+    Ok(Json(json!({ "accounts": s.db.deleted().await? })))
 }
 
 #[derive(Deserialize)]

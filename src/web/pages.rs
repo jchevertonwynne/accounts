@@ -18,7 +18,7 @@ macro_rules! page {
         }
     )*};
 }
-page!(Welcome Message Invited NewLink Offered DevLogin Home);
+page!(Delete Welcome Message Invited NewLink Offered DevLogin Home);
 
 #[derive(Template)]
 #[template(path = "welcome.html")]
@@ -53,6 +53,14 @@ pub struct Offered {
     pub app: String,
     pub role: String,
     pub token: String,
+}
+
+#[derive(Template)]
+#[template(path = "delete.html")]
+pub struct Delete {
+    pub account: Account,
+    pub own: bool,
+    pub apps: Vec<String>,
 }
 
 #[derive(Template)]

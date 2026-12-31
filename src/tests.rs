@@ -523,6 +523,78 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
 }
 
 #[tokio::test]
+async fn a_deleted_account_is_gone_and_the_apps_are_told() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let mut sam = w.browser("sam@x.com").await;
+    let mut coach = w.browser("coach@x.com").await;
+    let (sam_app, coach_app) = (sam.app_session().await, coach.app_session().await);
+    let id = async |session: &str| {
+        let caller = w.caller(session).await.1;
+        caller["account"]["id"].as_str().unwrap().to_string()
+    };
+    let (sam_id, coach_id) = (id(&sam_app).await, id(&coach_app).await);
+    let owner_id = id(&owner.app_session().await).await;
+    let link = sam.new_link("/shares", &[("role", "weight/coach")]).await;
+    coach.post("/share", &[("t", &link)]).await;
+    let deleted = async || {
+        let (status, list) = w
+            .api("weight-token", "GET", "/v1/deleted", Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        list["accounts"].clone()
+    };
+
+    // Not without confirming, not somebody else's, and never the owner's.
+    let delete = "/accounts/delete";
+    let yes = ("confirm", "DELETE");
+    let bad = StatusCode::BAD_REQUEST;
+    assert_eq!(sam.post(delete, &[]).await.status, bad);
+    assert_eq!(sam.post(delete, &[("confirm", "delete")]).await.status, bad);
+    let theirs = [("id", &*coach_id), yes];
+    assert_eq!(
+        sam.post(delete, &theirs).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let page = sam.get(&format!("{delete}?id={coach_id}")).await;
+    assert_eq!(page.status, StatusCode::NOT_FOUND);
+    assert_eq!(owner.post(delete, &[yes]).await.status, bad);
+    assert_eq!(
+        owner.post(delete, &[("id", &owner_id), yes]).await.status,
+        bad
+    );
+    let nobody = Browser::new(&w).post(delete, &[yes]).await;
+    assert_eq!(nobody.status, StatusCode::FORBIDDEN);
+    assert_eq!(deleted().await, json!([]));
+
+    assert!(sam.get(delete).await.body.contains("Delete your account"));
+    assert_eq!(sam.post(delete, &[yes]).await.status, StatusCode::OK);
+    assert_eq!(deleted().await, json!([sam_id]));
+    assert_eq!(w.caller(&sam_app).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.caller(&coach_app).await.1["access"], json!([]));
+    // Their Google login is nobody's again, and another invite is a new
+    // account with nothing of the old one.
+    assert_eq!(
+        sam.dev_login("sam@x.com", "").await.status,
+        StatusCode::FORBIDDEN
+    );
+    let mut sam = w.browser("sam@x.com").await;
+    assert_ne!(id(&sam.app_session().await).await, sam_id);
+
+    // The owner can delete somebody else's.
+    let page = owner.get(&format!("{delete}?id={coach_id}")).await.body;
+    assert!(page.contains("coach@x.com"));
+    let res = owner.post(delete, &[("id", &coach_id), yes]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert_eq!(deleted().await.as_array().unwrap().len(), 2);
+    assert_eq!(
+        coach.dev_login("coach@x.com", "").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert!(owner.get("/").await.body.contains("People"));
+}
+
+#[tokio::test]
 async fn settings_belong_to_one_account_in_one_app() {
     let w = world().await;
     let session = w.browser("sam@x.com").await.app_session().await;

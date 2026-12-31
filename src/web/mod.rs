@@ -39,6 +39,7 @@ pub fn router(server: &Server) -> Router {
         .route("/invite", get(show_invite))
         .route("/invites", post(create_invite))
         .route("/invites/withdraw", post(withdraw_invite))
+        .route("/accounts/delete", get(show_delete).post(delete))
         .route("/accounts/disable", post(disable))
         .route("/accounts/enable", post(enable))
         .route("/share", get(show_share).post(accept_share))
@@ -391,6 +392,74 @@ async fn disable(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
 
 async fn enable(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
     found(s.db.set_disabled(f.id, false, (s.now)()).await?)
+}
+
+/// Whose account a deletion is of: the person's own with no id, and with one,
+/// somebody else's, which takes being the owner.
+async fn to_delete(s: &Server, user: Account, id: &str) -> Result<Account, Error> {
+    let account = if id.is_empty() || id == user.id {
+        user
+    } else if user.owner {
+        s.db.account(id.to_string()).await?.ok_or(Error::NotFound)?
+    } else {
+        return Err(Error::NotFound);
+    };
+    if account.owner {
+        return Err(Error::Bad(
+            "The owner's account can't be deleted: nobody else could invite people.",
+        ));
+    }
+    Ok(account)
+}
+
+#[derive(Deserialize)]
+struct Delete {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    confirm: String,
+}
+
+async fn show_delete(State(s): State<Server>, User(user): User, Query(q): Query<Delete>) -> Page {
+    let mine = user.id.clone();
+    let account = to_delete(&s, user, &q.id).await?;
+    Ok(pages::Delete {
+        own: account.id == mine,
+        apps: manifests(&s)
+            .await?
+            .into_values()
+            .map(|m| m.label)
+            .collect(),
+        account,
+    }
+    .page())
+}
+
+async fn delete(
+    State(s): State<Server>,
+    User(user): User,
+    Form(f): Form<Delete>,
+) -> Result<Response, Error> {
+    let mine = user.id.clone();
+    let account = to_delete(&s, user, &f.id).await?;
+    if f.confirm.trim() != "DELETE" {
+        return Err(Error::Bad(
+            "Nothing was deleted. Type DELETE, in capitals, to confirm.",
+        ));
+    }
+    let own = account.id == mine;
+    if !s.db.delete_account(account.id, (s.now)()).await? {
+        return Err(Error::NotFound);
+    }
+    if !own {
+        return Ok(Redirect::to(HOME).into_response());
+    }
+    let page = pages::Message {
+        title: "Your account is deleted",
+        text: "You're signed out everywhere, and the apps are deleting what they had of yours.",
+    }
+    .page();
+    Ok(cookies::clear_session(&s, page))
 }
 
 #[derive(Deserialize)]

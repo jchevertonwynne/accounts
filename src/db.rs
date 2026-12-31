@@ -109,9 +109,19 @@ CREATE INDEX idx_grants_subject ON grants (subject);
 CREATE INDEX idx_grants_grantee ON grants (grantee);
 ";
 
+/// Accounts that have been deleted, for good: only the id, which is random and
+/// by then means nothing to anyone. Apps delete what they filed under it, and
+/// it is kept so that one restored from an old backup does so again.
+const DELETED: &str = "
+CREATE TABLE deleted (
+	id         TEXT    PRIMARY KEY,
+	deleted_at INTEGER NOT NULL
+) STRICT;
+";
+
 /// A step that has shipped is never edited; a change is a new one at the end.
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(SCHEMA)])
+    Migrations::new(vec![M::up(SCHEMA), M::up(DELETED)])
 }
 
 const MINUTE: i64 = 60;
@@ -243,7 +253,9 @@ impl Db {
                 "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
                  PRAGMA busy_timeout = 5000;
-                 PRAGMA foreign_keys = ON;",
+                 PRAGMA foreign_keys = ON;
+                 -- Overwrite what is deleted, not just unlink it.
+                 PRAGMA secure_delete = ON;",
             )
         });
         let pool = r2d2::Pool::builder()
@@ -431,6 +443,49 @@ impl Db {
                 c.execute("DELETE FROM sessions WHERE account_id = ?", [account])?;
             }
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn account(&self, id: String) -> Result<Option<Account>> {
+        self.run("db.GetAccount", move |c| {
+            Ok(
+                c.query_row("SELECT * FROM accounts WHERE id = ?", [id], account)
+                    .optional()?,
+            )
+        })
+        .await
+    }
+
+    /// Removes an account and everything here about it: how it signs in, its
+    /// sessions, settings and links, and what it shared or was shared. The
+    /// apps find out from [`Db::deleted`]. False for the owner's, without
+    /// which nobody could be invited, and for one that is not there.
+    pub async fn delete_account(&self, id: String, now: i64) -> Result<bool> {
+        self.run("db.DeleteAccount", move |c| {
+            // The rest goes with it, by ON DELETE CASCADE.
+            let gone = c.execute("DELETE FROM accounts WHERE id = ? AND owner = 0", [&id])? > 0;
+            if gone {
+                c.execute(
+                    "INSERT INTO deleted (id, deleted_at) VALUES (?, ?)",
+                    params![id, now],
+                )?;
+            }
+            Ok(gone)
+        })
+        .await
+    }
+
+    /// Every account ever deleted. Never one that exists: an app deletes data
+    /// on the strength of this.
+    pub async fn deleted(&self) -> Result<Vec<String>> {
+        self.run("db.ListDeleted", move |c| {
+            Ok(c.prepare(
+                "SELECT id FROM deleted WHERE id NOT IN (SELECT id FROM accounts)
+                 ORDER BY deleted_at, id",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
         })
         .await
     }

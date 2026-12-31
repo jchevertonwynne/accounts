@@ -59,6 +59,7 @@
 			<form method="post" action="/accounts/{% if a.disabled %}enable{% else %}disable{% endif %}">
 				<input type="hidden" name="id" value="{{ a.id }}">
 				<button class="quiet" aria-label="{% if a.disabled %}Enable{% else %}Disable{% endif %}: {{ a.name }}">{% if a.disabled %}Enable{% else %}Disable{% endif %}</button>
+				<a class="delete" href="/accounts/delete?id={{ a.id }}" aria-label="Delete: {{ a.name }}">Delete</a>
 			</form>
 			{%- endif %}
 		</li>
@@ -80,5 +81,6 @@
 		<form method="post" action="/logout"><button class="quiet">This browser</button></form>
 		<form method="post" action="/logout/everywhere"><button class="quiet">Everywhere</button></form>
 	</div>
+	{% if !user.owner %}<p class="after"><a class="delete" href="/accounts/delete">Delete your account</a></p>{% endif %}
 </section>
 {% endblock %}

@@ -76,6 +76,7 @@ sees only its own sessions, settings and grants.
 | `POST /v1/token` | `{code, code_verifier, redirect_uri}` → `{token, caller}` |
 | `POST /v1/caller` | `{token}` → the caller, or 404 once the session has ended |
 | `POST /v1/allows` | `{account, permission, owner}` → `{allowed}`, for something an app does with nobody there, such as a reminder |
+| `GET /v1/deleted` | → `{accounts}`, the id of every deleted account, whose data the app must delete |
 | `PUT /v1/settings` | `{token, settings}` → replace that account's settings |
 | `POST /v1/sign-out` | `{token}` → end the app's session |
 | `GET /backup.db` | the database, for the backup job's own token |
@@ -145,7 +146,16 @@ hold names and email addresses, so whatever keeps it should be private.
 Account ids are random, so an old backup can be restored without a new account
 later being given an id some app already has data under.
 
-## Not here yet
+After restoring an old one, delete again any account that was deleted since:
+the copy still has it, and has lost the note that it went.
 
-Deleting an account. Each app would have to delete its own data for it first,
-and nothing tells them to. Disabling one shuts it out of everything at once.
+## Deleting an account
+
+People can delete their own, and the owner anyone's but their own. Everything
+here about the account goes at once, sharing included. Its id, which is random,
+is kept for good in a list the apps read every few minutes (`GET /v1/deleted`),
+and each deletes whatever it filed under those ids. Because it is always the
+whole list, an app that was down catches up, and one restored from an old backup
+deletes the data again.
+
+Backups taken before then still hold a copy, and the page says so.

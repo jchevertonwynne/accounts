@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Delete account{% endblock %}
+{% block main %}
+<section>
+	<h1>{% if own %}Delete your account{% else %}Delete {{ account.name }}'s account{% endif %}</h1>
+	<p>This deletes the account{% if !own %} for {{ account.email }}{% endif %} and everything saved under it. It can't be undone.</p>
+	<ul class="plain">
+		{%- for app in apps %}
+		<li>{{ app }}: everything saved, within a few minutes.</li>
+		{%- endfor %}
+		<li>Sharing ends at once, both ways.</li>
+		<li>Backups made before now still hold a copy. It isn't reachable from any of these apps.</li>
+	</ul>
+	<form method="post" action="/accounts/delete" class="stack">
+		<input type="hidden" name="id" value="{{ account.id }}">
+		<label for="confirm">Type DELETE to confirm</label>
+		<input id="confirm" name="confirm" autocomplete="off" autocapitalize="characters" required pattern="DELETE">
+		<div class="row actions">
+			<button class="danger">Delete account</button>
+			<a class="button quiet" href="/">Cancel</a>
+		</div>
+	</form>
+</section>
+{% endblock %}
