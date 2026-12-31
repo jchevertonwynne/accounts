@@ -124,7 +124,9 @@ make check   # rustfmt, clippy, tests: what CI runs
 
 `make run` uses `--dev-login`, which stands in for Google and is refused unless
 `--public-url` is localhost. It registers `example` on port 8080 with the token
-`example-dev-token`, and `warmups` on port 8097 with `warmups-dev-token`.
+`example-dev-token`, `warmups` on port 8097 with
+`warmups-dev-token`, and `weight-tracker` on port 8090 with
+`weight-tracker-dev-token`.
 
 In production it takes `--google-client-id` and `--google-client-secret-file`
 instead. The Google client's redirect address is `/auth/google/callback` on the

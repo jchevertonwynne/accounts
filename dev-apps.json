@@ -12,5 +12,12 @@
       "http://localhost:8097/auth/callback"
     ],
     "token_sha256": "5549032a2f1bdd10d724d9069a7cd1a03e624c8d889f557bcc56ef7dc50afaef"
+  },
+  "weight-tracker": {
+    "url": "http://localhost:8090/",
+    "redirect_uris": [
+      "http://localhost:8090/auth/callback"
+    ],
+    "token_sha256": "40373b5eb771c8fceb89a8d7e9836d954be5b097189081fd31b791ea7bd30e3b"
   }
 }
