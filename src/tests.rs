@@ -809,12 +809,18 @@ async fn a_link_can_ask_for_roles_to_start_with() {
         ("them.weight", "viewer"),
     ];
     let link = owner.new_link("/invites", &ask).await;
+    // The next link starts from the same choices, and only their own.
+    let picked = "value=\"coach\" selected";
+    for form in ["/invites/new", "/links/new"] {
+        assert_eq!(owner.get(form).await.body.matches(picked).count(), 1);
+    }
     let mut sam = Browser::new(&w);
     let page = sam.get(&format!("/invite?t={link}")).await.body;
     assert!(page.contains("owner would be your Coach (read only)"));
     assert!(page.contains("d be owner"));
     assert_eq!(sam.dev_login("sam@x.com", &link).await.location, "/agree");
     let sam_app = sam.app_session().await;
+    assert!(!sam.get("/links/new").await.body.contains("selected"));
 
     // Joining is not agreeing.
     assert_eq!(access(&owner_app).await, json!([]));
@@ -856,6 +862,15 @@ async fn a_link_can_ask_for_roles_to_start_with() {
         "the no is not left waiting"
     );
 
+    // Whoever asked is told, until they have seen it; whoever agreed knows.
+    let news = w.sharing(&owner_app).await.remove(0);
+    assert_eq!(news["fresh"], true);
+    assert_eq!(w.sharing(&sam_app).await[0]["fresh"], false);
+    let (yes, gone) = (StatusCode::NO_CONTENT, StatusCode::CONFLICT);
+    assert_eq!(w.answer(&sam_app, "seen", &news["id"]).await, gone);
+    assert_eq!(w.answer(&owner_app, "seen", &news["id"]).await, yes);
+    assert_eq!(w.sharing(&owner_app).await[0]["fresh"], false);
+    assert_eq!(w.answer(&owner_app, "seen", &news["id"]).await, gone);
     // Between two who have accounts. One that asks for nothing goes home.
     let link = sam.new_link("/links", &[("me.weight", "viewer")]).await;
     let page = other.get(&format!("/connect?t={link}")).await.body;
@@ -864,6 +879,8 @@ async fn a_link_can_ask_for_roles_to_start_with() {
     assert_eq!(res.location, "/agree");
     let (ids, _) = waiting(&mut other).await;
     assert_eq!(ids.len(), 1);
+    let unanswered = "said yes to you as their Viewer";
+    assert!(sam.get("/").await.body.contains(unanswered));
     other
         .post("/agree", &[("shown", &ids[0]), ("yes", &ids[0])])
         .await;

@@ -85,6 +85,7 @@ sees only its own sessions, settings and grants.
 | `GET /v1/deleted` | → `{accounts}`, the id of every deleted account, whose data the app must delete |
 | `POST /v1/sharing` | `{token}` → `{roles, people, sharing}`: what the caller shares in this app, and is waiting to |
 | `POST /v1/sharing/ask` | `{token, account, role, give}` → ask someone they are connected with. `give` is for the role to be over the caller's data |
+| `POST /v1/sharing/seen` | `{token, id}` → the caller knows that this line of `sharing`, which is `fresh`, was agreed to |
 | `POST /v1/sharing/accept` · `/end` | `{token, id}` → agree to one line of `sharing`, or end, refuse or withdraw it. 409 if it has changed |
 | `PUT /v1/settings` | `{token, settings}` → replace that account's settings |
 | `POST /v1/sign-out` | `{token}` → end the app's session |

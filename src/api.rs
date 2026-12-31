@@ -32,6 +32,7 @@ pub fn router(server: &Server) -> Router {
         .route("/v1/deleted", get(deleted))
         .route("/v1/sharing", post(sharing))
         .route("/v1/sharing/ask", post(ask))
+        .route("/v1/sharing/seen", post(seen))
         .route("/v1/sharing/accept", post(accept))
         .route("/v1/sharing/end", post(end))
         .route("/v1/settings", put(put_settings))
@@ -290,6 +291,15 @@ async fn accept(
 ) -> Result<StatusCode, Error> {
     let me = who(&s, &app, q.token).await?.account.id;
     changed(s.db.accept(app, q.id, me, (s.now)()).await?)
+}
+
+async fn seen(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(q): Json<Line>,
+) -> Result<StatusCode, Error> {
+    let me = who(&s, &app, q.token).await?.account.id;
+    changed(s.db.seen(app, q.id, me).await?)
 }
 
 async fn end(

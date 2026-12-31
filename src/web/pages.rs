@@ -46,6 +46,10 @@ pub struct NewLink {
     pub title: &'static str,
     pub text: String,
     pub link: String,
+    /// To send it with, where the browser can share.
+    pub message: String,
+    /// Where to make the next one.
+    pub another: &'static str,
 }
 
 #[derive(Template)]
@@ -163,6 +167,9 @@ pub struct Choice {
     label: String,
     /// Name and label.
     roles: Vec<(String, String)>,
+    /// The roles chosen the last time, or "".
+    me: String,
+    them: String,
 }
 
 #[derive(Template)]
@@ -175,8 +182,16 @@ pub struct MakeLink {
 }
 
 impl MakeLink {
-    pub fn new(making: Making, manifests: &Manifests) -> MakeLink {
+    /// Starts from what the `last` one asked for: a coach brings in one client
+    /// after another.
+    pub fn new(making: Making, last: &[Offer], manifests: &Manifests) -> MakeLink {
+        let chosen = |app: &str, give: bool| {
+            let mut of = last.iter().filter(|o| o.app == app && o.give == give);
+            of.next().map(|o| o.role.clone()).unwrap_or_default()
+        };
         let choice = |(app, m): (&String, &Manifest)| Choice {
+            me: chosen(app, false),
+            them: chosen(app, true),
             app: app.clone(),
             label: m.label.clone(),
             roles: m
@@ -295,6 +310,16 @@ impl Home {
                             None
                         }
                     })
+                    .chain(o.asked.iter().filter_map(|g| {
+                        let (app, role) = labels(manifests, &g.app, &g.role);
+                        if g.grantee == p.id {
+                            Some(format!("{app}: hasn't said yes to being your {role}"))
+                        } else if g.subject == p.id {
+                            Some(format!("{app}: hasn't said yes to you as their {role}"))
+                        } else {
+                            None
+                        }
+                    }))
                     .collect(),
             })
             .collect();

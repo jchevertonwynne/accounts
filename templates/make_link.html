@@ -14,14 +14,14 @@
 			<legend>What you'd be for them</legend>
 			{%- for c in choices %}
 			<label class="pick"><span>{{ c.label }}</span>
-				<select name="me.{{ c.app }}"><option value="">Nothing</option>{% for (role, label) in c.roles %}<option value="{{ role }}">{{ label }}</option>{% endfor %}</select></label>
+				<select name="me.{{ c.app }}" autocomplete="off"><option value="">Nothing</option>{% for (role, label) in c.roles %}<option value="{{ role }}"{% if *role == c.me %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
 			{%- endfor %}
 		</fieldset>
 		<fieldset>
 			<legend>What they'd be for you</legend>
 			{%- for c in choices %}
 			<label class="pick"><span>{{ c.label }}</span>
-				<select name="them.{{ c.app }}"><option value="">Nothing</option>{% for (role, label) in c.roles %}<option value="{{ role }}">{{ label }}</option>{% endfor %}</select></label>
+				<select name="them.{{ c.app }}" autocomplete="off"><option value="">Nothing</option>{% for (role, label) in c.roles %}<option value="{{ role }}"{% if *role == c.them %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
 			{%- endfor %}
 		</fieldset>
 		<p class="after">They're asked to agree when they join. You can both change it later, in each app.</p>

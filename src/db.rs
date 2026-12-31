@@ -187,6 +187,13 @@ CREATE INDEX idx_invites_invited_by ON invites (invited_by);
 UPDATE invites SET invited_by = (SELECT id FROM accounts WHERE owner = 1);
 ";
 
+/// What each account last asked for with a link, to start the next one from;
+/// and who has yet to see that somebody said yes to them.
+const NEWS: &str = "
+ALTER TABLE accounts ADD COLUMN last_offers TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE grants ADD COLUMN news_for TEXT;
+";
+
 /// A step that has shipped is never edited; a change is a new one at the end.
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
@@ -195,6 +202,7 @@ fn migrations() -> Migrations<'static> {
         M::up(CONNECTIONS),
         M::up(OFFERS),
         M::up(INVITERS),
+        M::up(NEWS),
     ])
 }
 
@@ -328,6 +336,8 @@ pub struct Overview {
     pub people: Vec<Person>,
     /// Both ways: what it has given and what it was given.
     pub grants: Vec<Grant>,
+    /// What it has asked for and has no answer to.
+    pub asked: Vec<Grant>,
     pub links: Vec<ConnectLink>,
     /// The owner's alone; empty for anyone else.
     pub accounts: Vec<Account>,
@@ -349,6 +359,9 @@ pub struct Shared {
     /// Whether it is over the viewer's own data.
     pub give: bool,
     pub state: State,
+    /// Agreed to by the other one since the viewer asked, and not yet
+    /// [`Db::seen`].
+    pub fresh: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -664,6 +677,7 @@ impl Db {
         now: i64,
     ) -> Result<Option<String>> {
         self.run("db.CreateInvite", move |c| {
+            remember(c, &by.id, &offers)?;
             let room = by.owner || invited(c, &by.id, now)? < by.invite_limit;
             if !room {
                 return Ok(None);
@@ -684,6 +698,18 @@ impl Db {
                 ],
             )?;
             Ok(Some(token))
+        })
+        .await
+    }
+
+    /// What this account's last link asked for.
+    pub async fn last_offers(&self, account: String) -> Result<Vec<Offer>> {
+        self.run("db.GetLastOffers", move |c| {
+            Ok(c.query_row(
+                "SELECT last_offers AS offers FROM accounts WHERE id = ?",
+                [account],
+                offers,
+            )?)
         })
         .await
     }
@@ -737,6 +763,7 @@ impl Db {
         now: i64,
     ) -> Result<String> {
         self.run("db.CreateLink", move |c| {
+            remember(c, &account, &offers)?;
             let token = secret::token();
             c.execute(
                 "INSERT INTO links (id, token_hash, account_id, offers, expires_at)
@@ -867,11 +894,11 @@ impl Db {
     ) -> Result<()> {
         self.run("db.AnswerRequests", move |c| {
             for (id, yes) in answers {
-                let Some(g) = take_request(c, &id, &account, None)? else {
+                let Some((g, asker)) = take_request(c, &id, &account, None)? else {
                     continue;
                 };
                 if yes {
-                    give(c, g, now)?;
+                    give(c, g, asker, now)?;
                 }
             }
             Ok(())
@@ -882,10 +909,10 @@ impl Db {
     /// Agrees to a request in `app`. Only whoever was asked can.
     pub async fn accept(&self, app: String, id: String, account: String, now: i64) -> Result<bool> {
         self.run("db.AcceptRequest", move |c| {
-            let Some(g) = take_request(c, &id, &account, Some(&app))? else {
+            let Some((g, asker)) = take_request(c, &id, &account, Some(&app))? else {
                 return Ok(false);
             };
-            give(c, g, now)?;
+            give(c, g, asker, now)?;
             Ok(true)
         })
         .await
@@ -914,10 +941,11 @@ impl Db {
     pub async fn sharing(&self, app: String, account: String) -> Result<Vec<Shared>> {
         self.run("db.Sharing", move |c| {
             Ok(c.prepare(
-                "SELECT s.id AS sid, s.role, s.subject = ?2 AS give, s.asker, x.id, x.name
-                 FROM (SELECT id, app, subject, grantee, role, NULL AS asker FROM grants
+                "SELECT s.id AS sid, s.role, s.subject = ?2 AS give, s.asker,
+                        s.news_for IS ?2 AS fresh, x.id, x.name
+                 FROM (SELECT id, app, subject, grantee, role, NULL AS asker, news_for FROM grants
                        UNION ALL
-                       SELECT id, app, subject, grantee, role, asker FROM requests) s
+                       SELECT id, app, subject, grantee, role, asker, NULL FROM requests) s
                  JOIN accounts x ON x.id = iif(s.subject = ?2, s.grantee, s.subject)
                  WHERE s.app = ?1 AND (s.subject = ?2 OR s.grantee = ?2)
                    AND x.disabled_at IS NULL
@@ -934,9 +962,21 @@ impl Db {
                         Some(asker) if asker == account => State::Asked,
                         Some(_) => State::Asking,
                     },
+                    fresh: r.get("fresh")?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    /// Notes that `account` knows its request was agreed to.
+    pub async fn seen(&self, app: String, id: String, account: String) -> Result<bool> {
+        self.run("db.SeenGrant", move |c| {
+            Ok(c.execute(
+                "UPDATE grants SET news_for = NULL WHERE id = ? AND app = ? AND news_for = ?",
+                [id, app, account],
+            )? > 0)
         })
         .await
     }
@@ -963,6 +1003,10 @@ impl Db {
                     .prepare(
                         "SELECT * FROM grants WHERE subject = ?1 OR grantee = ?1 ORDER BY app",
                     )?
+                    .query_map([&account_.id], grant)?
+                    .collect::<rusqlite::Result<_>>()?,
+                asked: c
+                    .prepare("SELECT * FROM requests WHERE asker = ?1 ORDER BY app")?
                     .query_map([&account_.id], grant)?
                     .collect::<rusqlite::Result<_>>()?,
                 links: c
@@ -1251,6 +1295,14 @@ fn find_invite(c: &Connection, token: &str, now: i64) -> rusqlite::Result<Option
     .optional()
 }
 
+fn remember(c: &Connection, account: &str, offers: &[Offer]) -> Result<()> {
+    c.execute(
+        "UPDATE accounts SET last_offers = ? WHERE id = ?",
+        [&serde_json::to_string(offers)?, account],
+    )?;
+    Ok(())
+}
+
 /// How many invites `account` has used: people who are here, and links that
 /// somebody still might use.
 fn invited(c: &Connection, account: &str, now: i64) -> rusqlite::Result<i64> {
@@ -1291,31 +1343,40 @@ fn accept_invite(
     Ok(Some(id))
 }
 
-/// Removes a request that was `account`'s to answer.
+/// Removes a request that was `account`'s to answer. With it, who asked.
 fn take_request(
     c: &Connection,
     id: &str,
     account: &str,
     app: Option<&str>,
-) -> rusqlite::Result<Option<Grant>> {
+) -> rusqlite::Result<Option<(Grant, String)>> {
     c.query_row(
         "DELETE FROM requests
          WHERE id = ?1 AND (?3 IS NULL OR app = ?3)
            AND asker <> ?2 AND (subject = ?2 OR grantee = ?2)
          RETURNING *",
         params![id, account, app],
-        grant,
+        |r| Ok((grant(r)?, r.get("asker")?)),
     )
     .optional()
 }
 
 /// One role per person per app: the newest is what they last meant.
-fn give(c: &Connection, g: Grant, now: i64) -> rusqlite::Result<()> {
+fn give(c: &Connection, g: Grant, asker: String, now: i64) -> rusqlite::Result<()> {
     c.execute(
-        "INSERT INTO grants (id, app, subject, grantee, role, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (app, subject, grantee) DO UPDATE SET role = excluded.role",
-        params![secret::id(), g.app, g.subject, g.grantee, g.role, now],
+        "INSERT INTO grants (id, app, subject, grantee, role, created_at, news_for)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (app, subject, grantee)
+         DO UPDATE SET role = excluded.role, news_for = excluded.news_for",
+        params![
+            secret::id(),
+            g.app,
+            g.subject,
+            g.grantee,
+            g.role,
+            now,
+            asker
+        ],
     )?;
     Ok(())
 }

@@ -430,11 +430,13 @@ fn chosen(
 
 async fn new_invite(State(s): State<Server>, Inviter(user): Inviter) -> Page {
     let kind = pages::Making::Invite { owner: user.owner };
-    Ok(pages::MakeLink::new(kind, &manifests(&s).await?).page())
+    let last = s.db.last_offers(user.id).await?;
+    Ok(pages::MakeLink::new(kind, &last, &manifests(&s).await?).page())
 }
 
-async fn new_link(State(s): State<Server>, _: User) -> Page {
-    Ok(pages::MakeLink::new(pages::Making::Link, &manifests(&s).await?).page())
+async fn new_link(State(s): State<Server>, User(user): User) -> Page {
+    let last = s.db.last_offers(user.id).await?;
+    Ok(pages::MakeLink::new(pages::Making::Link, &last, &manifests(&s).await?).page())
 }
 
 type Fields = BTreeMap<String, String>;
@@ -462,6 +464,8 @@ async fn create_invite(
         ))?;
     Ok(pages::NewLink {
         title: "Invite ready",
+        message: format!("Here's your invite, {name}. It's only for you, and works for a week."),
+        another: "/invites/new",
         text: format!("Send this link to {name}. They'll sign in with Google to get an account."),
         link: s.link("/invite", &token),
     }
@@ -582,6 +586,8 @@ async fn create_link(State(s): State<Server>, User(user): User, Form(form): Form
     let token = s.db.create_link(user.id, offers, (s.now)()).await?;
     Ok(pages::NewLink {
         title: "Link ready",
+        message: "Connect with me here. The link works once, for a week.".into(),
+        another: "/links/new",
         text: "Send this to someone who has an account here. It connects the two of you. \
                Nothing is shared until they agree to it."
             .into(),
