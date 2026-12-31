@@ -45,8 +45,7 @@ pub fn router(server: &Server) -> Router {
         .route("/accounts/delete", get(show_delete).post(delete))
         .route("/accounts/disable", post(disable))
         .route("/accounts/enable", post(enable))
-        .route("/accounts/invites/allow", post(allow_invites))
-        .route("/accounts/invites/stop", post(stop_invites))
+        .route("/accounts/invites", post(set_invite_limit))
         .route("/connect", get(show_connect).post(accept_connect))
         .route("/links/new", get(new_link))
         .route("/links", post(create_link))
@@ -449,11 +448,18 @@ async fn create_invite(
     let name = form.remove("name").unwrap_or_default();
     let name = Name { name }.check()?;
     // Inviting is the owner's to hand out, and no further.
-    let can_invite = user.owner && form.contains_key("can_invite");
+    let limit = match form.remove("limit") {
+        Some(limit) if user.owner => check_limit(&limit)?,
+        _ => 0,
+    };
     let offers = chosen(&form, &manifests(&s).await?)?;
-    let token =
-        s.db.create_invite(user.id, name.clone(), can_invite, offers, (s.now)())
-            .await?;
+    let token = s
+        .db
+        .create_invite(user, name.clone(), limit, offers, (s.now)())
+        .await?
+        .ok_or(Error::Bad(
+            "You've used all of your invites. Withdraw one that hasn't been used, or ask for more.",
+        ))?;
     Ok(pages::NewLink {
         title: "Invite ready",
         text: format!("Send this link to {name}. They'll sign in with Google to get an account."),
@@ -470,12 +476,27 @@ async fn withdraw_invite(
     found(s.db.withdraw_invite(f.id, user).await?)
 }
 
-async fn allow_invites(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
-    found(s.db.set_can_invite(f.id, true).await?)
+/// Empty is none.
+fn check_limit(limit: &str) -> Result<i64, Error> {
+    match limit.trim() {
+        "" => Ok(0),
+        n => n
+            .parse()
+            .ok()
+            .filter(|n| (0..=pages::MAX_INVITES).contains(n))
+            .ok_or(Error::Bad("The number of invites is from 0 to 500.")),
+    }
 }
 
-async fn stop_invites(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
-    found(s.db.set_can_invite(f.id, false).await?)
+#[derive(Deserialize)]
+struct Limit {
+    id: String,
+    limit: String,
+}
+
+async fn set_invite_limit(State(s): State<Server>, _: Owner, Form(f): Form<Limit>) -> Done {
+    let limit = check_limit(&f.limit)?;
+    found(s.db.set_invite_limit(f.id, limit, (s.now)()).await?)
 }
 
 async fn disable(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {

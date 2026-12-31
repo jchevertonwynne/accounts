@@ -147,6 +147,9 @@ impl Agree {
     }
 }
 
+/// The most one person can be let to invite.
+pub const MAX_INVITES: i64 = 500;
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Making {
     /// For someone who has an account.
@@ -204,6 +207,8 @@ pub struct Home {
     /// Each with a line about it.
     accounts: Vec<(Account, String)>,
     invites: Vec<Item>,
+    /// How many more they can send. None for the owner, who has no limit.
+    left: Option<i64>,
 }
 
 fn until(expires_at: i64) -> String {
@@ -245,7 +250,11 @@ impl Home {
                 let mut about = vec![a.email.clone()];
                 about.extend(a.owner.then(|| "owner".into()));
                 about.extend(a.disabled.then(|| "disabled".into()));
-                about.extend(a.can_invite.then(|| "can invite people".into()));
+                let used = o.invited.get(&a.id).copied().unwrap_or(0);
+                about.extend(
+                    (a.invite_limit > 0)
+                        .then(|| format!("{used} of {} invites used", a.invite_limit)),
+                );
                 about.extend(by.map(|b| format!("invited by {}", b.name)));
                 (a.clone(), about.join(", "))
             })
@@ -270,6 +279,10 @@ impl Home {
                 })
                 .collect(),
             accounts,
+            left: (!user.owner).then(|| {
+                let used = o.invited.get(&user.id).copied().unwrap_or(0);
+                (user.invite_limit - used).max(0)
+            }),
             invites: o
                 .invites
                 .into_iter()

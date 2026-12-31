@@ -1,5 +1,6 @@
 //! Accounts, their sessions, and who may see whose data.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -170,16 +171,17 @@ ALTER TABLE invites ADD COLUMN offers TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE links ADD COLUMN offers TEXT NOT NULL DEFAULT '[]';
 ";
 
-/// Who besides the owner may invite people, and who invited whom. Everyone who
+/// How many people each account may invite, and who invited whom. The owner's is
+/// not used: they can always. Everyone who
 /// was invited before this was invited by the owner, and so was every invite.
 const INVITERS: &str = "
-ALTER TABLE accounts ADD COLUMN can_invite INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE accounts ADD COLUMN invite_limit INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE accounts ADD COLUMN invited_by TEXT REFERENCES accounts (id) ON DELETE SET NULL;
 CREATE INDEX idx_accounts_invited_by ON accounts (invited_by);
 UPDATE accounts SET invited_by = (SELECT id FROM accounts WHERE owner = 1) WHERE owner = 0;
 
--- can_invite is for the account it will make.
-ALTER TABLE invites ADD COLUMN can_invite INTEGER NOT NULL DEFAULT 0;
+-- invite_limit is for the account it will make.
+ALTER TABLE invites ADD COLUMN invite_limit INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE invites ADD COLUMN invited_by TEXT REFERENCES accounts (id) ON DELETE CASCADE;
 CREATE INDEX idx_invites_invited_by ON invites (invited_by);
 UPDATE invites SET invited_by = (SELECT id FROM accounts WHERE owner = 1);
@@ -210,15 +212,15 @@ pub struct Account {
     pub name: String,
     pub owner: bool,
     pub disabled: bool,
-    /// Lets them invite people, as the owner always can.
-    pub can_invite: bool,
+    /// How many people they may invite; for the owner, who may always, 0.
+    pub invite_limit: i64,
     /// The id of whoever invited them, if they are still here.
     pub invited_by: Option<String>,
 }
 
 impl Account {
     pub fn invites(&self) -> bool {
-        self.owner || self.can_invite
+        self.owner || self.invite_limit > 0
     }
 }
 
@@ -229,7 +231,7 @@ fn account(r: &Row) -> rusqlite::Result<Account> {
         name: r.get("name")?,
         owner: r.get("owner")?,
         disabled: r.get::<_, Option<i64>>("disabled_at")?.is_some(),
-        can_invite: r.get("can_invite")?,
+        invite_limit: r.get("invite_limit")?,
         invited_by: r.get("invited_by")?,
     })
 }
@@ -281,8 +283,8 @@ pub struct Invite {
     pub name: String,
     /// Whose it is, whom the new account is connected with.
     pub by: Person,
-    /// Whether the new account may invite people in turn.
-    pub can_invite: bool,
+    /// How many people the new account may invite in turn.
+    pub invite_limit: i64,
     pub offers: Vec<Offer>,
     pub expires_at: i64,
 }
@@ -331,6 +333,9 @@ pub struct Overview {
     pub accounts: Vec<Account>,
     /// This account's own; every one, for the owner.
     pub invites: Vec<Invite>,
+    /// How many of its invites each of `accounts` has used, or for anyone but
+    /// the owner, this one.
+    pub invited: BTreeMap<String, i64>,
 }
 
 /// Something two people share in one app, or that one has asked the other for,
@@ -649,20 +654,24 @@ impl Db {
     }
 
     /// Returns the secret for a link that makes an account, connected with
-    /// `by`.
+    /// `by`. None if they have invited as many as they may.
     pub async fn create_invite(
         &self,
-        by: String,
+        by: Account,
         name: String,
-        can_invite: bool,
+        invite_limit: i64,
         offers: Vec<Offer>,
         now: i64,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         self.run("db.CreateInvite", move |c| {
+            let room = by.owner || invited(c, &by.id, now)? < by.invite_limit;
+            if !room {
+                return Ok(None);
+            }
             let token = secret::token();
             c.execute(
                 "INSERT INTO invites
-                     (id, token_hash, name, offers, expires_at, invited_by, can_invite)
+                     (id, token_hash, name, offers, expires_at, invited_by, invite_limit)
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
                 params![
                     secret::id(),
@@ -670,11 +679,11 @@ impl Db {
                     name,
                     serde_json::to_string(&offers)?,
                     now + LINK_LIFE,
-                    by,
-                    can_invite
+                    by.id,
+                    invite_limit
                 ],
             )?;
-            Ok(token)
+            Ok(Some(token))
         })
         .await
     }
@@ -695,16 +704,24 @@ impl Db {
         .await
     }
 
-    /// Lets an account invite people, or stops it and withdraws the invites it
-    /// has out. Whoever it already invited stays.
-    pub async fn set_can_invite(&self, account: String, can: bool) -> Result<bool> {
-        self.run("db.SetCanInvite", move |c| {
+    /// Sets how many people an account may invite. Whoever it already invited
+    /// stays, but if there is no longer room for all of its unused invites, the
+    /// newest are withdrawn.
+    pub async fn set_invite_limit(&self, account: String, limit: i64, now: i64) -> Result<bool> {
+        self.run("db.SetInviteLimit", move |c| {
             let changed = c.execute(
-                "UPDATE accounts SET can_invite = ? WHERE id = ? AND owner = 0",
-                params![can, account],
+                "UPDATE accounts SET invite_limit = ? WHERE id = ? AND owner = 0",
+                params![limit, account],
             )?;
-            if changed > 0 && !can {
-                c.execute("DELETE FROM invites WHERE invited_by = ?", [account])?;
+            if changed > 0 {
+                c.execute(
+                    "DELETE FROM invites WHERE id IN (
+                         SELECT id FROM invites WHERE invited_by = ?1 AND expires_at > ?3
+                         ORDER BY expires_at, id
+                         LIMIT -1 OFFSET max(0, ?2 - (
+                             SELECT count(*) FROM accounts WHERE invited_by = ?1)))",
+                    params![account, limit, now],
+                )?;
             }
             Ok(changed > 0)
         })
@@ -961,6 +978,7 @@ impl Db {
                     })?
                     .collect::<rusqlite::Result<_>>()?,
                 accounts: vec![],
+                invited: BTreeMap::new(),
                 invites: c
                     .prepare(&format!(
                         "{SELECT_INVITES} WHERE i.expires_at > ?1 AND (?2 OR i.invited_by = ?3)
@@ -974,6 +992,10 @@ impl Db {
                     .prepare("SELECT * FROM accounts ORDER BY created_at, name")?
                     .query_map([], account)?
                     .collect::<rusqlite::Result<_>>()?;
+            }
+            let ids = overview.accounts.iter().map(|a| &a.id);
+            for id in ids.chain([&account_.id]) {
+                overview.invited.insert(id.clone(), invited(c, id, now)?);
             }
             Ok(overview)
         })
@@ -1214,7 +1236,7 @@ fn invite(r: &Row) -> rusqlite::Result<Invite> {
             id: r.get("invited_by")?,
             name: r.get("by_name")?,
         },
-        can_invite: r.get("can_invite")?,
+        invite_limit: r.get("invite_limit")?,
         offers: offers(r)?,
         expires_at: r.get("expires_at")?,
     })
@@ -1227,6 +1249,17 @@ fn find_invite(c: &Connection, token: &str, now: i64) -> rusqlite::Result<Option
         invite,
     )
     .optional()
+}
+
+/// How many invites `account` has used: people who are here, and links that
+/// somebody still might use.
+fn invited(c: &Connection, account: &str, now: i64) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT (SELECT count(*) FROM accounts WHERE invited_by = ?1)
+              + (SELECT count(*) FROM invites WHERE invited_by = ?1 AND expires_at > ?2)",
+        params![account, now],
+        |r| r.get(0),
+    )
 }
 
 /// Uses up an invite and creates the account it was for.
@@ -1242,9 +1275,16 @@ fn accept_invite(
     c.execute("DELETE FROM invites WHERE id = ?", [&invite.id])?;
     let id = secret::id();
     c.execute(
-        "INSERT INTO accounts (id, email, name, created_at, can_invite, invited_by)
+        "INSERT INTO accounts (id, email, name, created_at, invite_limit, invited_by)
          VALUES (?, ?, ?, ?, ?, ?)",
-        params![id, email, invite.name, now, invite.can_invite, invite.by.id],
+        params![
+            id,
+            email,
+            invite.name,
+            now,
+            invite.invite_limit,
+            invite.by.id
+        ],
     )?;
     connect(c, &invite.by.id, &id, now)?;
     request_all(c, invite.offers, &invite.by.id, &id, now)?;
@@ -1540,7 +1580,7 @@ mod tests {
         .unwrap();
         migrations().to_latest(&mut c).unwrap();
         let invite = find_invite(&c, "t", 0).unwrap().unwrap();
-        assert_eq!((&*invite.by.id, invite.can_invite), ("m", false));
+        assert_eq!((&*invite.by.id, invite.invite_limit), ("m", 0));
         let by: Vec<Option<String>> = c
             .prepare("SELECT invited_by FROM accounts ORDER BY id")
             .unwrap()

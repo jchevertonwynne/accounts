@@ -337,8 +337,6 @@ async fn only_the_owner_manages_people() {
         ("/invites/withdraw", ("id", &*id)),
         ("/accounts/disable", ("id", &*id)),
         ("/accounts/enable", ("id", &*id)),
-        ("/accounts/invites/allow", ("id", &*id)),
-        ("/accounts/invites/stop", ("id", &*id)),
     ] {
         assert_eq!(
             sam.post(uri, &[form]).await.status,
@@ -348,6 +346,10 @@ async fn only_the_owner_manages_people() {
         let status = Browser::new(&w).post(uri, &[form]).await.status;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
+
+    let more = [("id", &*id), ("limit", "9")];
+    let status = sam.post("/accounts/invites", &more).await.status;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Disabling ends the sessions apps hold, too.
     let session = sam.app_session().await;
@@ -640,17 +642,15 @@ async fn a_coach_can_be_let_to_invite() {
     let mut coach = w.browser("coach@x.com").await;
     let missing = StatusCode::NOT_FOUND;
     assert_eq!(coach.get("/invites/new").await.status, missing);
-    let id = owner.id_for("/accounts/invites/allow").await.unwrap();
-    owner.post("/accounts/invites/allow", &[("id", &id)]).await;
+    let id = owner.id_for("/accounts/invites").await.unwrap();
+    owner
+        .post("/accounts/invites", &[("id", &*id), ("limit", "5")])
+        .await;
 
     // With roles, and not the right to invite, which is not theirs to give.
     let form = coach.get("/invites/new").await.body;
-    assert!(form.contains("me.weight") && !form.contains("can_invite"));
-    let ask = [
-        ("name", "Sam"),
-        ("me.weight", "coach"),
-        ("can_invite", "on"),
-    ];
+    assert!(form.contains("me.weight") && !form.contains("limit"));
+    let ask = [("name", "Sam"), ("me.weight", "coach"), ("limit", "5")];
     let link = coach.new_link("/invites", &ask).await;
     let mut sam = Browser::new(&w);
     let page = sam.get(&format!("/invite?t={link}")).await.body;
@@ -701,18 +701,67 @@ async fn a_coach_can_be_let_to_invite() {
     owner.post("/accounts/enable", &[("id", &id)]).await;
     let page = kim.get(&format!("/invite?t={link}")).await;
     assert_eq!(page.status, StatusCode::OK);
-    owner.post("/accounts/invites/stop", &[("id", &id)]).await;
+    owner
+        .post("/accounts/invites", &[("id", &*id), ("limit", "0")])
+        .await;
     assert_eq!(kim.dev_login("kim@x.com", &link).await.status, bad);
     coach.dev_login("coach@x.com", "").await;
     assert_eq!(coach.get("/invites/new").await.status, missing);
     assert_eq!(sam.get("/").await.status, StatusCode::OK);
 
     // Or from the start, by an invite of the owner's.
-    let form = [("name", "Jo"), ("can_invite", "on")];
+    let form = [("name", "Jo"), ("limit", "1")];
     let link = owner.new_link("/invites", &form).await;
     let mut jo = Browser::new(&w);
     jo.dev_login("jo@x.com", &link).await;
     assert_eq!(jo.get("/invites/new").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_coach_can_only_invite_so_many() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let mut coach = w.browser("coach@x.com").await;
+    let id = owner.id_for("/accounts/invites").await.unwrap();
+    let bad = StatusCode::BAD_REQUEST;
+    for n in ["-1", "501", "two"] {
+        let form = [("id", &*id), ("limit", n)];
+        assert_eq!(owner.post("/accounts/invites", &form).await.status, bad);
+    }
+    let two = [("id", &*id), ("limit", "2")];
+    owner.post("/accounts/invites", &two).await;
+
+    // One who has joined and one still to: both count.
+    let link = coach.new_link("/invites", &[("name", "Sam")]).await;
+    let mut sam = Browser::new(&w);
+    sam.dev_login("sam@x.com", &link).await;
+    assert!(coach.get("/").await.body.contains("1 of 2 invites left"));
+    let kim = coach.new_link("/invites", &[("name", "Kim")]).await;
+    let more = [("name", "Jo")];
+    assert_eq!(coach.post("/invites", &more).await.status, bad);
+    let page = coach.get("/").await.body;
+    assert!(page.contains("used all 2 of your invites") && !page.contains("/invites/new"));
+    assert!(owner.get("/").await.body.contains("2 of 2 invites used"));
+    // The owner's own invites are not limited.
+    for name in ["A", "B", "C"] {
+        owner.new_link("/invites", &[("name", name)]).await;
+    }
+
+    // Withdrawing one gives it back, and so does its running out.
+    let unused = coach.id_for("/invites/withdraw").await.unwrap();
+    coach.post("/invites/withdraw", &[("id", &unused)]).await;
+    let mut late = Browser::new(&w);
+    assert_eq!(late.dev_login("kim@x.com", &kim).await.status, bad);
+    coach.new_link("/invites", &more).await;
+    w.advance(LINK_LIFE);
+    let kim = coach.new_link("/invites", &[("name", "Kim")]).await;
+
+    // Fewer than are here: they stay, and what is unused goes.
+    let one = [("id", &*id), ("limit", "1")];
+    owner.post("/accounts/invites", &one).await;
+    assert_eq!(late.dev_login("kim@x.com", &kim).await.status, bad);
+    assert_eq!(sam.get("/").await.status, StatusCode::OK);
+    assert_eq!(coach.post("/invites", &more).await.status, bad);
 }
 
 /// The ids on the page for agreeing, in order, and the page.
