@@ -11,11 +11,12 @@ stays in each app, filed under the account's id.
 - **Sign-in is with Google**, asking only for an email address. There are no
   passwords here. How someone signs in is a row in its own table, so another
   way can be added without changing what an account is.
-- **Accounts are by invitation.** The owner makes a link, which works once,
-  within 7 days. Anyone else who signs in is told they need one, and nothing
+- **Accounts are by invitation.** The owner, or someone the owner lets invite
+  people, makes a link, which works once, within 7 days. Only the owner can let
+  someone invite, sees every account, and can disable or delete one. Anyone else who signs in is told they need one, and nothing
   about them is stored.
 - **People connect once, then share per app.** Whoever accepts an invite is
-  connected with the owner. Any other two people connect with a link one sends
+  connected with whoever sent it. Any other two people connect with a link one sends
   the other. Connecting shares nothing. After that, in each app, either can ask
   for a role, such as weight-tracker's "coach", over the other's data or for the
   other to have it over theirs, and it takes effect when the other says yes.

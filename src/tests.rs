@@ -337,6 +337,8 @@ async fn only_the_owner_manages_people() {
         ("/invites/withdraw", ("id", &*id)),
         ("/accounts/disable", ("id", &*id)),
         ("/accounts/enable", ("id", &*id)),
+        ("/accounts/invites/allow", ("id", &*id)),
+        ("/accounts/invites/stop", ("id", &*id)),
     ] {
         assert_eq!(
             sam.post(uri, &[form]).await.status,
@@ -629,6 +631,88 @@ async fn a_kept_stylesheet_is_checked_before_it_is_used() {
         let tag = res.headers()[header::ETAG].to_str().unwrap().to_string();
         assert_eq!(ask(&tag).await.status(), StatusCode::NOT_MODIFIED);
     }
+}
+
+#[tokio::test]
+async fn a_coach_can_be_let_to_invite() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let mut coach = w.browser("coach@x.com").await;
+    let missing = StatusCode::NOT_FOUND;
+    assert_eq!(coach.get("/invites/new").await.status, missing);
+    let id = owner.id_for("/accounts/invites/allow").await.unwrap();
+    owner.post("/accounts/invites/allow", &[("id", &id)]).await;
+
+    // With roles, and not the right to invite, which is not theirs to give.
+    let form = coach.get("/invites/new").await.body;
+    assert!(form.contains("me.weight") && !form.contains("can_invite"));
+    let ask = [
+        ("name", "Sam"),
+        ("me.weight", "coach"),
+        ("can_invite", "on"),
+    ];
+    let link = coach.new_link("/invites", &ask).await;
+    let mut sam = Browser::new(&w);
+    let page = sam.get(&format!("/invite?t={link}")).await.body;
+    assert!(page.contains("coach would be your Coach"));
+    sam.dev_login("sam@x.com", &link).await;
+    assert_eq!(sam.get("/invites/new").await.status, missing);
+    let (ids, _) = waiting(&mut sam).await;
+    sam.post("/agree", &[("shown", &ids[0]), ("yes", &ids[0])])
+        .await;
+    let coach_app = coach.app_session().await;
+    let me = w.caller(&coach_app).await.1;
+    assert_eq!(me["access"][0]["account"]["name"], "Sam");
+    // Connected with who invited them, and nobody else.
+    let theirs = w.caller(&sam.app_session().await).await.1;
+    assert_eq!(theirs["people"].as_array().unwrap().len(), 1);
+    assert_eq!(theirs["people"][0]["name"], "coach");
+    // The owner sees where they came from; the coach sees no such list.
+    let all = owner.get("/").await.body;
+    assert!(all.contains("sam@x.com, invited by coach"));
+    assert!(!coach.get("/").await.body.contains("sam@x.com"));
+
+    // Each sees and withdraws their own invites; the owner, anybody's.
+    owner
+        .new_link("/invites", &[("name", "Ownersfriend")])
+        .await;
+    let page = coach.get("/").await.body;
+    assert!(!page.contains("Ownersfriend"));
+    let id_ = owner.id_for("/invites/withdraw").await.unwrap();
+    let form = [("id", &*id_)];
+    assert_eq!(coach.post("/invites/withdraw", &form).await.status, missing);
+    owner.post("/invites/withdraw", &form).await;
+    coach.new_link("/invites", &[("name", "Kim")]).await;
+    assert!(owner.get("/").await.body.contains("from coach, unused"));
+    let id_ = owner.id_for("/invites/withdraw").await.unwrap();
+    let status = owner
+        .post("/invites/withdraw", &[("id", &id_)])
+        .await
+        .status;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    // An invite is worth nothing while its sender is disabled, or once they
+    // may not invite. Those already here stay.
+    let bad = StatusCode::BAD_REQUEST;
+    let link = coach.new_link("/invites", &[("name", "Kim")]).await;
+    let mut kim = Browser::new(&w);
+    owner.post("/accounts/disable", &[("id", &id)]).await;
+    assert_eq!(kim.dev_login("kim@x.com", &link).await.status, bad);
+    owner.post("/accounts/enable", &[("id", &id)]).await;
+    let page = kim.get(&format!("/invite?t={link}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    owner.post("/accounts/invites/stop", &[("id", &id)]).await;
+    assert_eq!(kim.dev_login("kim@x.com", &link).await.status, bad);
+    coach.dev_login("coach@x.com", "").await;
+    assert_eq!(coach.get("/invites/new").await.status, missing);
+    assert_eq!(sam.get("/").await.status, StatusCode::OK);
+
+    // Or from the start, by an invite of the owner's.
+    let form = [("name", "Jo"), ("can_invite", "on")];
+    let link = owner.new_link("/invites", &form).await;
+    let mut jo = Browser::new(&w);
+    jo.dev_login("jo@x.com", &link).await;
+    assert_eq!(jo.get("/invites/new").await.status, StatusCode::OK);
 }
 
 /// The ids on the page for agreeing, in order, and the page.

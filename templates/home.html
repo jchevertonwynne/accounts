@@ -37,28 +37,39 @@
 	{% endif %}
 	<p class="after"><a class="button quiet" href="/links/new">Connect with someone</a></p>
 </section>
+{% if user.invites() %}
+<section>
+	<h2>Invite people</h2>
+	<p>For someone who doesn't have an account yet.</p>
+	{% if !invites.is_empty() %}
+	{% call list::items(invites, "/invites/withdraw", "Withdraw") %}{% endcall %}
+	{% endif %}
+	<p class="after"><a class="button quiet" href="/invites/new">Invite someone new</a></p>
+</section>
+{% endif %}
 {% if user.owner %}
 <section>
 	<h2>All accounts</h2>
 	<ul>
-	{%- for a in accounts %}
-		<li>
-			<div><strong>{{ a.name }}</strong><span>{{ a.email }}{% if a.owner %}, owner{% endif %}{% if a.disabled %}, disabled{% endif %}</span></div>
+	{%- for (a, about) in accounts %}
+		<li class="account">
+			<div><strong>{{ a.name }}</strong><span>{{ about }}</span></div>
 			{%- if !a.owner %}
-			<form method="post" action="/accounts/{% if a.disabled %}enable{% else %}disable{% endif %}">
-				<input type="hidden" name="id" value="{{ a.id }}">
-				<button class="quiet" aria-label="{% if a.disabled %}Enable{% else %}Disable{% endif %}: {{ a.name }}">{% if a.disabled %}Enable{% else %}Disable{% endif %}</button>
+			<div class="manage">
+				<form method="post" action="/accounts/invites/{% if a.can_invite %}stop{% else %}allow{% endif %}">
+					<input type="hidden" name="id" value="{{ a.id }}">
+					<button class="quiet" aria-label="{% if a.can_invite %}Stop invites{% else %}Let invite{% endif %}: {{ a.name }}">{% if a.can_invite %}Stop invites{% else %}Let invite{% endif %}</button>
+				</form>
+				<form method="post" action="/accounts/{% if a.disabled %}enable{% else %}disable{% endif %}">
+					<input type="hidden" name="id" value="{{ a.id }}">
+					<button class="quiet" aria-label="{% if a.disabled %}Enable{% else %}Disable{% endif %}: {{ a.name }}">{% if a.disabled %}Enable{% else %}Disable{% endif %}</button>
+				</form>
 				<a class="delete" href="/accounts/delete?id={{ a.id }}" aria-label="Delete: {{ a.name }}">Delete</a>
-			</form>
+			</div>
 			{%- endif %}
 		</li>
 	{%- endfor %}
 	</ul>
-	{% if !invites.is_empty() %}
-	<h3>Invites</h3>
-	{% call list::items(invites, "/invites/withdraw", "Withdraw") %}{% endcall %}
-	{% endif %}
-	<p class="after"><a class="button quiet" href="/invites/new">Invite someone new</a></p>
 </section>
 {% endif %}
 <section>

@@ -45,6 +45,8 @@ pub fn router(server: &Server) -> Router {
         .route("/accounts/delete", get(show_delete).post(delete))
         .route("/accounts/disable", post(disable))
         .route("/accounts/enable", post(enable))
+        .route("/accounts/invites/allow", post(allow_invites))
+        .route("/accounts/invites/stop", post(stop_invites))
         .route("/connect", get(show_connect).post(accept_connect))
         .route("/links/new", get(new_link))
         .route("/links", post(create_link))
@@ -222,6 +224,21 @@ impl FromRequestParts<Server> for Owner {
     }
 }
 
+/// Someone who may invite people. To anyone else the route does not exist.
+struct Inviter(Account);
+
+impl FromRequestParts<Server> for Inviter {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, s: &Server) -> Result<Self, Error> {
+        let user = User::from_request_parts(parts, s).await?.0;
+        match user.invites() {
+            true => Ok(Inviter(user)),
+            false => Err(Error::NotFound),
+        }
+    }
+}
+
 type Page = Result<Html<String>, Error>;
 type Done = Result<Redirect, Error>;
 
@@ -371,13 +388,13 @@ async fn show_invite(
              Send it to whoever it's for.",
         ));
     }
-    let Some((invite, from)) = s.db.invite(link.t.clone(), (s.now)()).await? else {
+    let Some(invite) = s.db.invite(link.t.clone(), (s.now)()).await? else {
         return Err(Error::Bad(signin::BAD_INVITE));
     };
     Ok(pages::Invited {
         name: invite.name,
-        asks: pages::asks(&from, &invite.offers, &manifests(&s).await?),
-        from,
+        asks: pages::asks(&invite.by.name, &invite.offers, &manifests(&s).await?),
+        from: invite.by.name,
         token: link.t,
     }
     .page())
@@ -412,22 +429,31 @@ fn chosen(
     Ok(offers)
 }
 
-async fn new_invite(State(s): State<Server>, _: Owner) -> Page {
-    Ok(pages::MakeLink::new(true, &manifests(&s).await?).page())
+async fn new_invite(State(s): State<Server>, Inviter(user): Inviter) -> Page {
+    let kind = pages::Making::Invite { owner: user.owner };
+    Ok(pages::MakeLink::new(kind, &manifests(&s).await?).page())
 }
 
 async fn new_link(State(s): State<Server>, _: User) -> Page {
-    Ok(pages::MakeLink::new(false, &manifests(&s).await?).page())
+    Ok(pages::MakeLink::new(pages::Making::Link, &manifests(&s).await?).page())
 }
 
 type Fields = BTreeMap<String, String>;
 
 /// The link is shown once, on this page: only its hash is kept.
-async fn create_invite(State(s): State<Server>, _: Owner, Form(mut form): Form<Fields>) -> Page {
+async fn create_invite(
+    State(s): State<Server>,
+    Inviter(user): Inviter,
+    Form(mut form): Form<Fields>,
+) -> Page {
     let name = form.remove("name").unwrap_or_default();
     let name = Name { name }.check()?;
+    // Inviting is the owner's to hand out, and no further.
+    let can_invite = user.owner && form.contains_key("can_invite");
     let offers = chosen(&form, &manifests(&s).await?)?;
-    let token = s.db.create_invite(name.clone(), offers, (s.now)()).await?;
+    let token =
+        s.db.create_invite(user.id, name.clone(), can_invite, offers, (s.now)())
+            .await?;
     Ok(pages::NewLink {
         title: "Invite ready",
         text: format!("Send this link to {name}. They'll sign in with Google to get an account."),
@@ -436,8 +462,20 @@ async fn create_invite(State(s): State<Server>, _: Owner, Form(mut form): Form<F
     .page())
 }
 
-async fn withdraw_invite(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
-    found(s.db.withdraw_invite(f.id).await?)
+async fn withdraw_invite(
+    State(s): State<Server>,
+    Inviter(user): Inviter,
+    Form(f): Form<Id>,
+) -> Done {
+    found(s.db.withdraw_invite(f.id, user).await?)
+}
+
+async fn allow_invites(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
+    found(s.db.set_can_invite(f.id, true).await?)
+}
+
+async fn stop_invites(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
+    found(s.db.set_can_invite(f.id, false).await?)
 }
 
 async fn disable(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {

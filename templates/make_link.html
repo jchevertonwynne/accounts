@@ -26,6 +26,10 @@
 		</fieldset>
 		<p class="after">They're asked to agree when they join. You can both change it later, in each app.</p>
 		{% endif %}
+		{% if owner %}
+		<label class="tick"><input type="checkbox" name="can_invite" autocomplete="off">
+			<span><strong>Let them invite people</strong>For a coach, to bring in their own clients.</span></label>
+		{% endif %}
 		<div class="row actions"><button>Create link</button><a class="button quiet" href="/">Cancel</a></div>
 	</form>
 </section>

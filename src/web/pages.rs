@@ -147,6 +147,14 @@ impl Agree {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Making {
+    /// For someone who has an account.
+    Link,
+    /// For someone who does not, by the owner or somebody they let invite.
+    Invite { owner: bool },
+}
+
 pub struct Choice {
     app: String,
     label: String,
@@ -159,11 +167,12 @@ pub struct Choice {
 pub struct MakeLink {
     /// For a new account, rather than to someone who has one.
     invite: bool,
+    owner: bool,
     choices: Vec<Choice>,
 }
 
 impl MakeLink {
-    pub fn new(invite: bool, manifests: &Manifests) -> MakeLink {
+    pub fn new(making: Making, manifests: &Manifests) -> MakeLink {
         let choice = |(app, m): (&String, &Manifest)| Choice {
             app: app.clone(),
             label: m.label.clone(),
@@ -174,7 +183,8 @@ impl MakeLink {
                 .collect(),
         };
         MakeLink {
-            invite,
+            invite: making != Making::Link,
+            owner: making == Making::Invite { owner: true },
             choices: manifests
                 .iter()
                 .filter(|(_, m)| !m.roles.is_empty())
@@ -191,7 +201,8 @@ pub struct Home {
     apps: Vec<AppLink>,
     people: Vec<Contact>,
     links: Vec<Item>,
-    accounts: Vec<Account>,
+    /// Each with a line about it.
+    accounts: Vec<(Account, String)>,
     invites: Vec<Item>,
 }
 
@@ -225,6 +236,20 @@ impl Home {
                     .collect(),
             })
             .collect();
+        let accounts = o
+            .accounts
+            .iter()
+            .map(|a| {
+                let by = a.invited_by.as_ref();
+                let by = by.and_then(|id| o.accounts.iter().find(|b| b.id == *id && !b.owner));
+                let mut about = vec![a.email.clone()];
+                about.extend(a.owner.then(|| "owner".into()));
+                about.extend(a.disabled.then(|| "disabled".into()));
+                about.extend(a.can_invite.then(|| "can invite people".into()));
+                about.extend(by.map(|b| format!("invited by {}", b.name)));
+                (a.clone(), about.join(", "))
+            })
+            .collect();
         Home {
             apps: s
                 .apps
@@ -244,14 +269,17 @@ impl Home {
                     detail: until(l.expires_at),
                 })
                 .collect(),
-            accounts: o.accounts,
+            accounts,
             invites: o
                 .invites
                 .into_iter()
                 .map(|i| Item {
                     id: i.id,
                     title: i.name,
-                    detail: until(i.expires_at),
+                    detail: match i.by.id == user.id {
+                        true => until(i.expires_at),
+                        false => format!("from {}, {}", i.by.name, until(i.expires_at)),
+                    },
                 })
                 .collect(),
             user,
