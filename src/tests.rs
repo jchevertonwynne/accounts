@@ -616,6 +616,23 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
 }
 
 #[tokio::test]
+async fn an_app_can_check_an_address_it_already_has() {
+    let w = world().await;
+    let session = w.browser("sam@x.com").await.app_session().await;
+    let ask = async |token: &str, emails: Value| {
+        let body = json!({"token": token, "emails": emails});
+        w.api("weight-token", "POST", "/v1/owns", body).await
+    };
+    let (_, reply) = ask(&session, json!(["owner@x.com", "Sam@X.com ", ""])).await;
+    assert_eq!(reply, json!({"emails": ["Sam@X.com "]}));
+    // Another's is not told apart from nobody's, and no address is given out.
+    let (_, reply) = ask(&session, json!(["owner@x.com", "who@x.com"])).await;
+    assert_eq!(reply, json!({"emails": []}));
+    let (status, _) = ask("nobody", json!(["sam@x.com"])).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_kept_stylesheet_is_checked_before_it_is_used() {
     let w = world().await;
     for file in ["/style.css", "/copy.js"] {

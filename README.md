@@ -82,6 +82,7 @@ sees only its own sessions, settings and grants.
 | `POST /v1/token` | `{code, code_verifier, redirect_uri}` → `{token, caller}` |
 | `POST /v1/caller` | `{token}` → the caller, or 404 once the session has ended |
 | `POST /v1/allows` | `{account, permission, owner}` → `{allowed}`, for something an app does with nobody there, such as a reminder |
+| `POST /v1/owns` | `{token, emails}` → `{emails}`, those of them the caller signs in with, for an app with something filed under addresses from before it had accounts |
 | `GET /v1/deleted` | → `{accounts}`, the id of every deleted account, whose data the app must delete |
 | `POST /v1/sharing` | `{token}` → `{roles, people, sharing}`: what the caller shares in this app, and is waiting to |
 | `POST /v1/sharing/ask` | `{token, account, role, give}` → ask someone they are connected with. `give` is for the role to be over the caller's data |

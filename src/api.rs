@@ -29,6 +29,7 @@ pub fn router(server: &Server) -> Router {
         .route("/v1/token", post(token))
         .route("/v1/caller", post(caller))
         .route("/v1/allows", post(allows))
+        .route("/v1/owns", post(owns))
         .route("/v1/deleted", get(deleted))
         .route("/v1/sharing", post(sharing))
         .route("/v1/sharing/ask", post(ask))
@@ -168,6 +169,29 @@ async fn allows(
 ) -> Result<Json<Value>, Error> {
     let allowed = s.db.allows(app, q.account, q.permission, q.owner).await?;
     Ok(Json(json!({ "allowed": allowed })))
+}
+
+#[derive(Deserialize)]
+struct Addresses {
+    token: String,
+    emails: Vec<String>,
+}
+
+/// Which of these addresses, if any, is the one the person behind a session
+/// signs in with, for an app that has something filed under addresses from
+/// before it had accounts. Only for someone who is there, and only addresses
+/// the app already holds: it is still never told one.
+async fn owns(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(q): Json<Addresses>,
+) -> Result<Json<Value>, Error> {
+    let me = who(&s, &app, q.token).await?.account.id;
+    let mine = s.db.account(me).await?.map(|a| a.email);
+    let normal = homelab::access::normalize_email;
+    let same = |e: &String| mine.as_deref().is_some_and(|m| normal(m) == normal(e));
+    let owned: Vec<_> = q.emails.into_iter().filter(same).collect();
+    Ok(Json(json!({ "emails": owned })))
 }
 
 /// Every account that has been deleted, whose data an app must delete too. The
