@@ -669,7 +669,18 @@ async fn a_coach_can_be_let_to_invite() {
     assert_eq!(theirs["people"][0]["name"], "coach");
     // The owner sees where they came from; the coach sees no such list.
     let all = owner.get("/").await.body;
-    assert!(all.contains("sam@x.com, invited by coach"));
+    let (_, group) = all.split_once("1 person coach invited").unwrap();
+    assert!(group.contains("sam@x.com"));
+    // Someone Sam brings in is here through the coach too.
+    let sam_id = w.caller(&sam.app_session().await).await.1["account"]["id"].clone();
+    let form = [("id", sam_id.as_str().unwrap()), ("limit", "1")];
+    owner.post("/accounts/invites", &form).await;
+    let link = sam.new_link("/invites", &[("name", "Lee")]).await;
+    Browser::new(&w).dev_login("lee@x.com", &link).await;
+    let all = owner.get("/").await.body;
+    let (_, group) = all.split_once("2 people coach invited").unwrap();
+    assert!(group.contains("lee@x.com, invited by Sam"));
+    assert_eq!(all.matches("lee@x.com").count(), 1);
     assert!(!coach.get("/").await.body.contains("sam@x.com"));
 
     // Each sees and withdraws their own invites; the owner, anybody's.

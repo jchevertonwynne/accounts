@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "items.html" as list %}
+{% import "account_row.html" as row %}
 {% block main %}
 <section>
 	<h1>Hi {{ user.name }}</h1>
@@ -51,23 +52,18 @@
 <section>
 	<h2>All accounts</h2>
 	<ul>
-	{%- for (a, about) in accounts %}
+	{%- for g in accounts %}
 		<li class="account">
-			<div><strong>{{ a.name }}</strong><span>{{ about }}</span></div>
-			{%- if !a.owner %}
-			<div class="manage">
-				<form method="post" action="/accounts/invites" class="limit">
-					<input type="hidden" name="id" value="{{ a.id }}">
-					<label for="limit-{{ a.id }}">People they can invite</label>
-					<input id="limit-{{ a.id }}" type="number" inputmode="numeric" name="limit" min="0" max="{{ MAX_INVITES }}" value="{{ a.invite_limit }}" required autocomplete="off">
-					<button class="quiet" aria-label="Set how many people {{ a.name }} can invite">Set</button>
-				</form>
-				<form method="post" action="/accounts/{% if a.disabled %}enable{% else %}disable{% endif %}">
-					<input type="hidden" name="id" value="{{ a.id }}">
-					<button class="quiet" aria-label="{% if a.disabled %}Enable{% else %}Disable{% endif %}: {{ a.name }}">{% if a.disabled %}Enable{% else %}Disable{% endif %}</button>
-				</form>
-				<a class="delete" href="/accounts/delete?id={{ a.id }}" aria-label="Delete: {{ a.name }}">Delete</a>
-			</div>
+			{%- call row::account(g.head) %}{% endcall %}
+			{%- if !g.invited.is_empty() %}
+			<details class="invited">
+				<summary>{{ g.invited.len() }} {% if g.invited.len() == 1 %}person{% else %}people{% endif %} {{ g.head.account.name }} invited</summary>
+				<ul>
+				{%- for m in g.invited %}
+					<li class="account">{% call row::account(m) %}{% endcall %}</li>
+				{%- endfor %}
+				</ul>
+			</details>
 			{%- endif %}
 		</li>
 	{%- endfor %}

@@ -13,7 +13,7 @@ stays in each app, filed under the account's id.
   way can be added without changing what an account is.
 - **Accounts are by invitation.** The owner, or someone the owner lets invite
   people, makes a link, which works once, within 7 days. Only the owner can let
-  someone invite, sets how many people they may, sees every account, and can disable or delete one. Anyone else who signs in is told they need one, and nothing
+  someone invite, sets how many people they may, sees every account, under whoever invited it, and can disable or delete one. Anyone else who signs in is told they need one, and nothing
   about them is stored.
 - **People connect once, then share per app.** Whoever accepts an invite is
   connected with whoever sent it. Any other two people connect with a link one sends

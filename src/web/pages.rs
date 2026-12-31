@@ -204,11 +204,68 @@ pub struct Home {
     apps: Vec<AppLink>,
     people: Vec<Contact>,
     links: Vec<Item>,
-    /// Each with a line about it.
-    accounts: Vec<(Account, String)>,
+    accounts: Vec<Group>,
     invites: Vec<Item>,
     /// How many more they can send. None for the owner, who has no limit.
     left: Option<i64>,
+}
+
+/// An account in the owner's list, with a line about it.
+pub struct Member {
+    account: Account,
+    about: String,
+}
+
+/// Someone the owner invited, and everyone who is here through them: those they
+/// invited, and those that these did.
+pub struct Group {
+    head: Member,
+    invited: Vec<Member>,
+}
+
+fn groups(o: &Overview) -> Vec<Group> {
+    // Who invited `a`, unless it was the owner or they are gone.
+    fn by<'a>(o: &'a Overview, a: &Account) -> Option<&'a Account> {
+        let id = a.invited_by.as_ref()?;
+        o.accounts.iter().find(|b| b.id == *id && !b.owner)
+    }
+    fn head<'a>(o: &'a Overview, a: &'a Account) -> &'a Account {
+        by(o, a).map_or(a, |b| head(o, b))
+    }
+    let member = |a: &Account, top: &Account| {
+        let mut about = vec![a.email.clone()];
+        about.extend(a.owner.then(|| "owner".into()));
+        about.extend(a.disabled.then(|| "disabled".into()));
+        let used = o.invited.get(&a.id).copied().unwrap_or(0);
+        about.extend(
+            (a.invite_limit > 0).then(|| format!("{used} of {} invites used", a.invite_limit)),
+        );
+        // Being listed under them says it already.
+        let through = by(o, a).filter(|b| b.id != top.id);
+        about.extend(through.map(|b| format!("invited by {}", b.name)));
+        Member {
+            account: a.clone(),
+            about: about.join(", "),
+        }
+    };
+    let mut groups: Vec<(&Account, Vec<Member>)> = Vec::new();
+    for a in o.accounts.iter().filter(|a| by(o, a).is_none()) {
+        groups.push((a, vec![]));
+    }
+    for a in &o.accounts {
+        let top = head(o, a);
+        let group = groups.iter_mut().find(|(g, _)| g.id == top.id);
+        if let Some((_, invited)) = group.filter(|_| a.id != top.id) {
+            invited.push(member(a, top));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(top, invited)| Group {
+            head: member(top, top),
+            invited,
+        })
+        .collect()
 }
 
 fn until(expires_at: i64) -> String {
@@ -241,24 +298,7 @@ impl Home {
                     .collect(),
             })
             .collect();
-        let accounts = o
-            .accounts
-            .iter()
-            .map(|a| {
-                let by = a.invited_by.as_ref();
-                let by = by.and_then(|id| o.accounts.iter().find(|b| b.id == *id && !b.owner));
-                let mut about = vec![a.email.clone()];
-                about.extend(a.owner.then(|| "owner".into()));
-                about.extend(a.disabled.then(|| "disabled".into()));
-                let used = o.invited.get(&a.id).copied().unwrap_or(0);
-                about.extend(
-                    (a.invite_limit > 0)
-                        .then(|| format!("{used} of {} invites used", a.invite_limit)),
-                );
-                about.extend(by.map(|b| format!("invited by {}", b.name)));
-                (a.clone(), about.join(", "))
-            })
-            .collect();
+        let accounts = groups(&o);
         Home {
             apps: s
                 .apps
