@@ -283,6 +283,17 @@ pub enum State {
     Asking,
 }
 
+/// What came of [`Db::ask`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Asked {
+    Sent,
+    /// The two are not connected.
+    Strangers,
+    /// They have just that already, or one of them is waiting for the other to
+    /// say yes to it.
+    Already,
+}
+
 /// What an app is told about the person behind a session.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Caller {
@@ -658,9 +669,9 @@ impl Db {
     }
 
     /// Asks the other side of `g`, whose id is ignored, to agree to it.
-    /// Replaces what either had asked before about the same app and data.
-    /// False if the two are not connected.
-    pub async fn ask(&self, g: Grant, asker: String, now: i64) -> Result<bool> {
+    /// Replaces what either had asked before about the same app and data, if it
+    /// was for another role.
+    pub async fn ask(&self, g: Grant, asker: String, now: i64) -> Result<Asked> {
         self.run("db.Ask", move |c| {
             let connected: bool = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM connections WHERE a = min(?1, ?2) AND b = max(?1, ?2))",
@@ -668,7 +679,20 @@ impl Db {
                 |r| r.get(0),
             )?;
             if !connected {
-                return Ok(false);
+                return Ok(Asked::Strangers);
+            }
+            let already: bool = c.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM grants
+                     WHERE app = ?1 AND subject = ?2 AND grantee = ?3 AND role = ?4
+                     UNION ALL
+                     SELECT 1 FROM requests
+                     WHERE app = ?1 AND subject = ?2 AND grantee = ?3 AND role = ?4)",
+                [&g.app, &g.subject, &g.grantee, &g.role],
+                |r| r.get(0),
+            )?;
+            if already {
+                return Ok(Asked::Already);
             }
             // A new row, not a changed one: someone agreeing to the page they
             // have open must not agree to a role swapped in since.
@@ -681,7 +705,7 @@ impl Db {
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
                 params![secret::id(), g.app, g.subject, g.grantee, g.role, asker, now],
             )?;
-            Ok(true)
+            Ok(Asked::Sent)
         })
         .await
     }

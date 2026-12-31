@@ -17,7 +17,7 @@ use subtle::ConstantTimeEq as _;
 
 use crate::Server;
 use crate::apps::Manifest;
-use crate::db::{Caller, Grant, Person, Shared};
+use crate::db::{Asked, Caller, Grant, Person, Shared};
 
 /// The name of the app that is calling.
 #[derive(Clone)]
@@ -255,8 +255,12 @@ async fn ask(
         grantee,
     };
     match s.db.ask(grant, me, (s.now)()).await? {
-        true => Ok(StatusCode::NO_CONTENT),
-        false => Err(refuse("you aren't connected with them")),
+        Asked::Sent => Ok(StatusCode::NO_CONTENT),
+        Asked::Strangers => Err(refuse("you aren't connected with them")),
+        Asked::Already => Err(Error::Refused(
+            StatusCode::CONFLICT,
+            "that is shared or asked for already".into(),
+        )),
     }
 }
 

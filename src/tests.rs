@@ -63,7 +63,7 @@ async fn world_with(login: Login) -> World {
     };
     let manifest = json!({
         "label": "Weight tracker",
-        "roles": {"coach": {"label": "Coach (read only)", "can": ["entries:read"]}},
+        "roles": {"coach": {"label": "Coach (read only)", "can": ["entries:read"]}, "viewer": {"label": "Viewer", "can": ["goals:read"]}},
         "settings": {"unit": {"type": "string", "enum": ["kg", "lb"], "default": "kg"}},
     });
     let (status, _) = world
@@ -523,8 +523,12 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "another app's session");
     assert_eq!(w.caller(&coach_app).await.1["access"], json!([]));
-    // Asking again takes the first one back.
-    w.ask(&coach_app, &sam_id, "coach", false).await;
+    // Nobody asks for what is already waiting, whichever of them asked.
+    assert_eq!(w.ask(&coach_app, &sam_id, "coach", false).await, gone);
+    assert_eq!(w.ask(&sam_app, &coach_id, "coach", true).await, gone);
+    assert_eq!(&w.sharing(&sam_app).await[0]["id"], first);
+    // Asking for something else takes the first one back.
+    assert_eq!(w.ask(&coach_app, &sam_id, "viewer", false).await, yes);
     assert_eq!(w.answer(&sam_app, "accept", first).await, gone);
     // No, and then the other way round: sam asks, coach agrees.
     let second = w.sharing(&sam_app).await.remove(0);
@@ -534,6 +538,10 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
     let third = w.sharing(&coach_app).await.remove(0);
     assert_eq!(w.answer(&coach_app, "accept", &third["id"]).await, yes);
     assert_eq!(w.sharing(&sam_app).await[0]["state"], "on");
+    // Nor for what they have.
+    assert_eq!(w.ask(&sam_app, &coach_id, "coach", true).await, gone);
+    assert_eq!(w.ask(&coach_app, &sam_id, "coach", false).await, gone);
+    assert_eq!(w.sharing(&sam_app).await.len(), 1);
     let page = sam.get("/").await.body;
     assert!(page.contains("Weight tracker: your Coach (read only)"));
 
