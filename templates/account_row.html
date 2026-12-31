@@ -1,18 +1,24 @@
 {% macro account(m) -%}
-	<div><strong>{{ m.account.name }}</strong><span>{{ m.about }}</span></div>
-	{%- if !m.account.owner %}
-	<div class="manage">
-		<form method="post" action="/accounts/invites" class="limit">
-			<input type="hidden" name="id" value="{{ m.account.id }}">
-			<label for="limit-{{ m.account.id }}">People they can invite</label>
-			<input id="limit-{{ m.account.id }}" type="number" inputmode="numeric" name="limit" min="0" max="{{ MAX_INVITES }}" value="{{ m.account.invite_limit }}" required autocomplete="off">
-			<button class="quiet" aria-label="Set how many people {{ m.account.name }} can invite">Set</button>
-		</form>
-		<form method="post" action="/accounts/{% if m.account.disabled %}enable{% else %}disable{% endif %}">
-			<input type="hidden" name="id" value="{{ m.account.id }}">
-			<button class="quiet" aria-label="{% if m.account.disabled %}Enable{% else %}Disable{% endif %}: {{ m.account.name }}">{% if m.account.disabled %}Enable{% else %}Disable{% endif %}</button>
-		</form>
-		<a class="delete" href="/accounts/delete?id={{ m.account.id }}" aria-label="Delete: {{ m.account.name }}">Delete</a>
-	</div>
+	{%- if m.account.owner %}
+	<div class="who"><strong>{{ m.account.name }}</strong><span>{{ m.about }}</span></div>
+	{%- else %}
+	<details class="manage" id="a-{{ m.account.id }}">
+		<summary aria-label="Manage {{ m.account.name }}"><span class="who"><strong>{{ m.account.name }}</strong><span>{{ m.about }}</span></span><span class="toggle" aria-hidden="true">Manage</span></summary>
+		<div class="controls">
+			<form method="post" action="/accounts/invites" class="limit">
+				<input type="hidden" name="id" value="{{ m.account.id }}">
+				<label for="limit-{{ m.account.id }}">People {{ m.account.name }} can invite</label>
+				<input id="limit-{{ m.account.id }}" type="number" inputmode="numeric" name="limit" min="0" max="{{ MAX_INVITES }}" value="{{ m.account.invite_limit }}" required autocomplete="off">
+				<button class="quiet">Set</button>
+			</form>
+			<div class="row">
+				<form method="post" action="/accounts/{% if m.account.disabled %}enable{% else %}disable{% endif %}">
+					<input type="hidden" name="id" value="{{ m.account.id }}">
+					<button class="quiet">{% if m.account.disabled %}Enable{% else %}Disable{% endif %}</button>
+				</form>
+				<a class="button quiet delete" href="/accounts/delete?id={{ m.account.id }}">Delete</a>
+			</div>
+		</div>
+	</details>
 	{%- endif %}
 {%- endmacro -%}

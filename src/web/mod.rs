@@ -255,6 +255,14 @@ struct Id {
     id: String,
 }
 
+/// Back to that account in the owner's list, rather than the top of the page.
+fn found_account(changed: bool, id: &str) -> Done {
+    match changed {
+        true => Ok(Redirect::to(&format!("/#a-{id}"))),
+        false => Err(Error::NotFound),
+    }
+}
+
 fn found(changed: bool) -> Done {
     match changed {
         true => Ok(Redirect::to(HOME)),
@@ -500,15 +508,25 @@ struct Limit {
 
 async fn set_invite_limit(State(s): State<Server>, _: Owner, Form(f): Form<Limit>) -> Done {
     let limit = check_limit(&f.limit)?;
-    found(s.db.set_invite_limit(f.id, limit, (s.now)()).await?)
+    found_account(
+        s.db.set_invite_limit(f.id.clone(), limit, (s.now)())
+            .await?,
+        &f.id,
+    )
 }
 
 async fn disable(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
-    found(s.db.set_disabled(f.id, true, (s.now)()).await?)
+    found_account(
+        s.db.set_disabled(f.id.clone(), true, (s.now)()).await?,
+        &f.id,
+    )
 }
 
 async fn enable(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
-    found(s.db.set_disabled(f.id, false, (s.now)()).await?)
+    found_account(
+        s.db.set_disabled(f.id.clone(), false, (s.now)()).await?,
+        &f.id,
+    )
 }
 
 /// Whose account a deletion is of: the person's own with no id, and with one,
