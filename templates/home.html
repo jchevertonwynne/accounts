@@ -3,7 +3,7 @@
 {% block main %}
 <section>
 	<h1>Hi {{ user.name }}</h1>
-	<p>You're signed in as {{ user.email }}. Only your name is shown to people you share with.</p>
+	<p>You're signed in as {{ user.email }}. Only your name is shown to people you connect with.</p>
 	<form method="post" action="/name" class="stack">
 		<label for="name">Your name</label>
 		<div class="row"><input id="name" name="name" value="{{ user.name }}" maxlength="40" required><button>Save</button></div>
@@ -19,38 +19,27 @@
 	</ul>
 </section>
 {% endif %}
-{% if !choices.is_empty() || !given.is_empty() || !shares.is_empty() %}
 <section>
-	<h2>Who can see your data</h2>
-	{% if given.is_empty() %}<p>Only you.</p>{% else %}{% call list::items(given, "/grants/revoke", "Remove") %}{% endcall %}{% endif %}
-	{% if !shares.is_empty() %}
+	<h2>Your people</h2>
+	{% if people.is_empty() %}<p>Nobody yet. Connect with someone to share things with them.</p>{% else %}
+	<ul>
+	{%- for p in people %}
+		<li>
+			<div><strong>{{ p.name }}</strong>{% for l in p.lines %}<span>{{ l }}</span>{% endfor %}</div>
+			<a class="button quiet" href="/person?id={{ p.id }}" aria-label="Sharing with {{ p.name }}">Sharing</a>
+		</li>
+	{%- endfor %}
+	</ul>
+	{% endif %}
+	{% if !links.is_empty() %}
 	<h3>Links you've made</h3>
-	{% call list::items(shares, "/shares/withdraw", "Withdraw") %}{% endcall %}
+	{% call list::items(links, "/links/withdraw", "Withdraw") %}{% endcall %}
 	{% endif %}
-	{% if !choices.is_empty() %}
-	<form method="post" action="/shares" class="stack">
-		<label for="role">Share with someone</label>
-		<div class="row">
-			<select id="role" name="role">
-			{%- for c in choices %}
-				<option value="{{ c.value }}">{{ c.label }}</option>
-			{%- endfor %}
-			</select>
-			<button>Create link</button>
-		</div>
-	</form>
-	{% endif %}
+	<form method="post" action="/links" class="stack"><button class="quiet">Connect with someone new</button></form>
 </section>
-{% endif %}
-{% if !received.is_empty() %}
-<section>
-	<h2>Shared with you</h2>
-	{% call list::items(received, "/grants/revoke", "Leave") %}{% endcall %}
-</section>
-{% endif %}
 {% if user.owner %}
 <section>
-	<h2>People</h2>
+	<h2>All accounts</h2>
 	<ul>
 	{%- for a in accounts %}
 		<li>

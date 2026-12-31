@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Connect{% endblock %}
+{% block main %}
+<section>
+	<h1>Connect with {{ from }}?</h1>
+	<p>You'll see each other's names, and can ask each other to share things in these apps. Connecting shares nothing by itself.</p>
+	<form method="post" action="/connect">
+		<input type="hidden" name="t" value="{{ token }}">
+		<div class="row"><button>Connect</button><a class="button quiet" href="/">Not now</a></div>
+	</form>
+</section>
+{% endblock %}

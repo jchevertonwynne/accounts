@@ -11,13 +11,13 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq as _;
 
 use crate::Server;
 use crate::apps::Manifest;
-use crate::db::Caller;
+use crate::db::{Caller, Grant, Person, Shared};
 
 /// The name of the app that is calling.
 #[derive(Clone)]
@@ -30,6 +30,10 @@ pub fn router(server: &Server) -> Router {
         .route("/v1/caller", post(caller))
         .route("/v1/allows", post(allows))
         .route("/v1/deleted", get(deleted))
+        .route("/v1/sharing", post(sharing))
+        .route("/v1/sharing/ask", post(ask))
+        .route("/v1/sharing/accept", post(accept))
+        .route("/v1/sharing/end", post(end))
         .route("/v1/settings", put(put_settings))
         .route("/v1/sign-out", post(sign_out))
         .layer(DefaultBodyLimit::max(64 << 10))
@@ -170,6 +174,127 @@ async fn allows(
 /// has been restored from a backup, then puts itself right.
 async fn deleted(State(s): State<Server>) -> Result<Json<Value>, Error> {
     Ok(Json(json!({ "accounts": s.db.deleted().await? })))
+}
+
+/// Everything an app needs to let someone share what they have in it: these
+/// four take the session, not an account id, so that an app can only ask,
+/// agree or refuse for someone who is there.
+#[derive(Serialize)]
+struct Sharing {
+    /// What the app declared, to choose from.
+    roles: Vec<RoleLabel>,
+    /// Who they could ask.
+    people: Vec<Person>,
+    sharing: Vec<Shared>,
+}
+
+#[derive(Serialize)]
+struct RoleLabel {
+    role: String,
+    label: String,
+}
+
+async fn sharing(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(session): Json<Session>,
+) -> Result<Json<Sharing>, Error> {
+    let caller = who(&s, &app, session.token).await?;
+    let manifest = s.db.manifest(app.clone()).await?.unwrap_or_default();
+    Ok(Json(Sharing {
+        roles: manifest
+            .roles
+            .into_iter()
+            .map(|(role, r)| RoleLabel {
+                role,
+                label: r.label,
+            })
+            .collect(),
+        people: caller.people,
+        sharing: s.db.sharing(app, caller.account.id).await?,
+    }))
+}
+
+async fn who(s: &Server, app: &str, token: String) -> Result<Caller, Error> {
+    let caller = s.db.caller(app.to_string(), token, (s.now)()).await?;
+    caller.ok_or_else(no_session)
+}
+
+#[derive(Deserialize)]
+struct Ask {
+    token: String,
+    /// The other person.
+    account: String,
+    role: String,
+    /// True for them to have the role over the caller's data, false for the
+    /// caller to have it over theirs.
+    give: bool,
+}
+
+/// Nothing is shared until the other one agrees.
+async fn ask(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(q): Json<Ask>,
+) -> Result<StatusCode, Error> {
+    let me = who(&s, &app, q.token).await?.account.id;
+    let manifest = s.db.manifest(app.clone()).await?.unwrap_or_default();
+    let refuse = |msg: &str| Error::Refused(StatusCode::UNPROCESSABLE_ENTITY, msg.into());
+    if !manifest.roles.contains_key(&q.role) {
+        return Err(refuse("that isn't a role here"));
+    }
+    let (subject, grantee) = match q.give {
+        true => (me.clone(), q.account),
+        false => (q.account, me.clone()),
+    };
+    let grant = Grant {
+        id: String::new(),
+        app,
+        role: q.role,
+        subject,
+        grantee,
+    };
+    match s.db.ask(grant, me, (s.now)()).await? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(refuse("you aren't connected with them")),
+    }
+}
+
+#[derive(Deserialize)]
+struct Line {
+    token: String,
+    /// Of an entry in `sharing`.
+    id: String,
+}
+
+/// It may have been withdrawn since the page was loaded. Not a 404, which is
+/// for the session.
+fn changed(done: bool) -> Result<StatusCode, Error> {
+    match done {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(Error::Refused(
+            StatusCode::CONFLICT,
+            "that has changed since".into(),
+        )),
+    }
+}
+
+async fn accept(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(q): Json<Line>,
+) -> Result<StatusCode, Error> {
+    let me = who(&s, &app, q.token).await?.account.id;
+    changed(s.db.accept(app, q.id, me, (s.now)()).await?)
+}
+
+async fn end(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(q): Json<Line>,
+) -> Result<StatusCode, Error> {
+    let me = who(&s, &app, q.token).await?.account.id;
+    changed(s.db.end_sharing(app, q.id, me).await?)
 }
 
 #[derive(Deserialize)]

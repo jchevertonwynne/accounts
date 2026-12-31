@@ -18,7 +18,7 @@ macro_rules! page {
         }
     )*};
 }
-page!(Delete Welcome Message Invited NewLink Offered DevLogin Home);
+page!(Delete Welcome Message Invited NewLink Connect Person DevLogin Home);
 
 #[derive(Template)]
 #[template(path = "welcome.html")]
@@ -47,11 +47,9 @@ pub struct NewLink {
 }
 
 #[derive(Template)]
-#[template(path = "offered.html")]
-pub struct Offered {
+#[template(path = "connect.html")]
+pub struct Connect {
     pub from: String,
-    pub app: String,
-    pub role: String,
     pub token: String,
 }
 
@@ -75,12 +73,6 @@ pub struct AppLink {
     url: String,
 }
 
-/// A role someone can offer, and the form value that names it.
-pub struct Choice {
-    value: String,
-    label: String,
-}
-
 /// A line with a button that undoes it.
 pub struct Item {
     id: String,
@@ -88,15 +80,33 @@ pub struct Item {
     detail: String,
 }
 
+/// Someone the user is connected with, and in a line each, what they share.
+pub struct Contact {
+    id: String,
+    name: String,
+    lines: Vec<String>,
+}
+
+type Manifests = BTreeMap<String, Manifest>;
+
+/// "Weight tracker" and "Coach (read only)". An app or role that has since gone
+/// is still named, by its bare name, so that it can still be ended.
+fn labels(manifests: &Manifests, g: &Grant) -> (String, String) {
+    let manifest = manifests.get(&g.app);
+    let app = manifest.map_or(&g.app, |m| &m.label);
+    let role = manifest
+        .and_then(|m| m.roles.get(&g.role))
+        .map_or(&g.role, |r| &r.label);
+    (app.clone(), role.clone())
+}
+
 #[derive(Template)]
 #[template(path = "home.html")]
 pub struct Home {
     user: Account,
     apps: Vec<AppLink>,
-    choices: Vec<Choice>,
-    given: Vec<Item>,
-    received: Vec<Item>,
-    shares: Vec<Item>,
+    people: Vec<Contact>,
+    links: Vec<Item>,
     accounts: Vec<Account>,
     invites: Vec<Item>,
 }
@@ -108,32 +118,29 @@ fn until(expires_at: i64) -> String {
 }
 
 impl Home {
-    pub fn new(
-        s: &Server,
-        user: Account,
-        o: Overview,
-        manifests: &BTreeMap<String, Manifest>,
-    ) -> Home {
-        // An app or role that has since gone is still listed, by its bare
-        // name, so that it can still be revoked.
-        let describe = |app: &str, role: &str| {
-            let manifest = manifests.get(app);
-            let app = manifest.map_or(app, |m| &m.label);
-            let role = manifest
-                .and_then(|m| m.roles.get(role))
-                .map_or(role, |r| &r.label);
-            format!("{app}: {role}")
-        };
-        let grants = |grants: Vec<Grant>| {
-            grants
-                .into_iter()
-                .map(|g| Item {
-                    detail: describe(&g.app, &g.role),
-                    id: g.id,
-                    title: g.other,
-                })
-                .collect()
-        };
+    pub fn new(s: &Server, user: Account, o: Overview, manifests: &Manifests) -> Home {
+        let people = o
+            .people
+            .iter()
+            .map(|p| Contact {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                lines: o
+                    .grants
+                    .iter()
+                    .filter_map(|g| {
+                        let (app, role) = labels(manifests, g);
+                        if g.grantee == p.id {
+                            Some(format!("{app}: your {role}"))
+                        } else if g.subject == p.id {
+                            Some(format!("{app}: you're their {role}"))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
         Home {
             apps: s
                 .apps
@@ -143,24 +150,14 @@ impl Home {
                     url: app.url.to_string(),
                 })
                 .collect(),
-            choices: manifests
-                .iter()
-                .flat_map(|(app, m)| {
-                    m.roles.iter().map(move |(role, r)| Choice {
-                        value: format!("{app}/{role}"),
-                        label: format!("{}: {}", m.label, r.label),
-                    })
-                })
-                .collect(),
-            given: grants(o.given),
-            received: grants(o.received),
-            shares: o
-                .shares
+            people,
+            links: o
+                .links
                 .into_iter()
-                .map(|sh| Item {
-                    title: describe(&sh.app, &sh.role),
-                    id: sh.id,
-                    detail: until(sh.expires_at),
+                .map(|l| Item {
+                    id: l.id,
+                    title: "Link to connect".into(),
+                    detail: until(l.expires_at),
                 })
                 .collect(),
             accounts: o.accounts,
@@ -175,5 +172,40 @@ impl Home {
                 .collect(),
             user,
         }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "person.html")]
+pub struct Person {
+    id: String,
+    name: String,
+    /// What they can do with the user's data, and the other way round.
+    given: Vec<Item>,
+    received: Vec<Item>,
+}
+
+impl Person {
+    /// None if the user is not connected with `id`.
+    pub fn new(id: &str, o: Overview, manifests: &Manifests) -> Option<Person> {
+        let person = o.people.into_iter().find(|p| p.id == id)?;
+        let item = |g: &Grant| {
+            let (title, detail) = labels(manifests, g);
+            Item {
+                id: g.id.clone(),
+                title,
+                detail,
+            }
+        };
+        let grants = |keep: fn(&Grant) -> &String| {
+            let theirs = |g: &&Grant| keep(g) == id;
+            o.grants.iter().filter(theirs).map(item).collect::<Vec<_>>()
+        };
+        Some(Person {
+            given: grants(|g| &g.grantee),
+            received: grants(|g| &g.subject),
+            id: person.id,
+            name: person.name,
+        })
     }
 }

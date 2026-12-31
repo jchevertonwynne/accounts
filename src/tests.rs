@@ -108,6 +108,28 @@ impl World {
         .await
     }
 
+    /// What someone signed in to the weight app sees of sharing there.
+    async fn sharing(&self, session: &str) -> Vec<Value> {
+        let body = json!({"token": session});
+        let (status, v) = self.api("weight-token", "POST", "/v1/sharing", body).await;
+        assert_eq!(status, StatusCode::OK);
+        v["sharing"].as_array().unwrap().clone()
+    }
+
+    async fn ask(&self, session: &str, id: &Value, role: &str, give: bool) -> StatusCode {
+        let body = json!({"token": session, "account": id, "role": role, "give": give});
+        self.api("weight-token", "POST", "/v1/sharing/ask", body)
+            .await
+            .0
+    }
+
+    /// Accepts or ends one line of `sharing`.
+    async fn answer(&self, session: &str, how: &str, id: &Value) -> StatusCode {
+        let body = json!({"token": session, "id": id});
+        let path = format!("/v1/sharing/{how}");
+        self.api("weight-token", "POST", &path, body).await.0
+    }
+
     /// Signs `email` in, with an invite from the owner if they need one.
     async fn browser(&self, email: &str) -> Browser<'_> {
         let mut browser = Browser::new(self);
@@ -211,6 +233,13 @@ impl<'a> Browser<'a> {
         let (_, form) = page.split_once(&format!("action=\"{action}\""))?;
         let (_, id) = form.split_once("name=\"id\" value=\"")?;
         Some(id.split('"').next()?.to_string())
+    }
+
+    /// Connects two people, with a link.
+    async fn connect(&mut self, other: &mut Browser<'_>) {
+        let link = self.new_link("/links", &[]).await;
+        let res = other.post("/connect", &[("t", &link)]).await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER);
     }
 
     /// Follows an app's sign-in as far as the code.
@@ -444,26 +473,69 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
     let (sam_app, coach_app) = (sam.app_session().await, coach.app_session().await);
     let sam_id = w.caller(&sam_app).await.1["account"]["id"].clone();
 
-    let link = sam.new_link("/shares", &[("role", "weight/coach")]).await;
+    let other_app = other.app_session().await;
+    let sam_ = sam_id.as_str().unwrap().to_string();
+    let coach_id = w.caller(&coach_app).await.1["account"]["id"].clone();
+    let coach_ = coach_id.as_str().unwrap();
+    let (yes, no) = (StatusCode::NO_CONTENT, StatusCode::UNPROCESSABLE_ENTITY);
+    let gone = StatusCode::CONFLICT;
+
+    // Strangers cannot ask each other for anything, or see each other's page.
+    assert_eq!(w.ask(&coach_app, &sam_id, "coach", false).await, no);
+    let page = format!("/person?id={sam_}");
+    assert_eq!(coach.get(&page).await.status, StatusCode::NOT_FOUND);
+
+    let link = sam.new_link("/links", &[]).await;
+    let bad = StatusCode::BAD_REQUEST;
+    assert_eq!(sam.post("/connect", &[("t", &link)]).await.status, bad);
+    let offer = coach.get(&format!("/connect?t={link}")).await.body;
+    assert!(offer.contains("Connect with sam?"));
+    assert_eq!(coach.get(&page).await.status, StatusCode::NOT_FOUND);
+    coach.post("/connect", &[("t", &link)]).await;
+    assert_eq!(other.post("/connect", &[("t", &link)]).await.status, bad);
+    assert_eq!(coach.get(&page).await.status, StatusCode::OK);
+    let people = w.caller(&coach_app).await.1["people"].to_string();
+    assert!(people.contains("\"sam\"") && people.contains("\"owner\""));
+    assert!(!people.contains("other") && !people.contains('@'));
+    assert_eq!(w.caller(&coach_app).await.1["access"], json!([]));
+
+    // Asking is not having, and the one who asked cannot answer.
+    assert_eq!(w.ask(&coach_app, &sam_id, "coach", false).await, yes);
+    let mine = w.sharing(&coach_app).await.remove(0);
     assert_eq!(
-        sam.post("/share", &[("t", &link)]).await.status,
-        StatusCode::BAD_REQUEST
+        (&mine["state"], &mine["give"]),
+        (&json!("asked"), &json!(false))
     );
-    let offer = coach.get(&format!("/share?t={link}")).await.body;
-    assert!(offer.contains("sam wants to share") && offer.contains("Coach (read only)"));
+    let theirs = w.sharing(&sam_app).await.remove(0);
     assert_eq!(
-        w.caller(&coach_app).await.1["access"],
-        json!([]),
-        "looking is not accepting"
+        (&theirs["state"], &theirs["give"]),
+        (&json!("asking"), &json!(true))
     );
-    assert_eq!(
-        coach.post("/share", &[("t", &link)]).await.status,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(
-        other.post("/share", &[("t", &link)]).await.status,
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(theirs["person"]["name"], "coach");
+    let first = &theirs["id"];
+    for session in [&coach_app, &other_app] {
+        assert_eq!(w.answer(session, "accept", first).await, gone);
+    }
+    assert_eq!(w.answer(&other_app, "end", first).await, gone);
+    let elsewhere = json!({"token": sam_app, "id": first});
+    let (status, _) = w
+        .api("warmups-token", "POST", "/v1/sharing/accept", elsewhere)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another app's session");
+    assert_eq!(w.caller(&coach_app).await.1["access"], json!([]));
+    // Asking again takes the first one back.
+    w.ask(&coach_app, &sam_id, "coach", false).await;
+    assert_eq!(w.answer(&sam_app, "accept", first).await, gone);
+    // No, and then the other way round: sam asks, coach agrees.
+    let second = w.sharing(&sam_app).await.remove(0);
+    assert_eq!(w.answer(&sam_app, "end", &second["id"]).await, yes);
+    assert_eq!(w.sharing(&coach_app).await, [] as [Value; 0]);
+    w.ask(&sam_app, &coach_id, "coach", true).await;
+    let third = w.sharing(&coach_app).await.remove(0);
+    assert_eq!(w.answer(&coach_app, "accept", &third["id"]).await, yes);
+    assert_eq!(w.sharing(&sam_app).await[0]["state"], "on");
+    let page = sam.get("/").await.body;
+    assert!(page.contains("Weight tracker: your Coach (read only)"));
 
     let granted = json!([{"account": {"id": sam_id, "name": "sam"}, "role": "coach", "can": ["entries:read"]}]);
     assert_eq!(w.caller(&coach_app).await.1["access"], granted);
@@ -471,7 +543,6 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
     assert_eq!(w.caller(&sam_app).await.1["access"], json!([]));
 
     // The same, asked with nobody there.
-    let coach_id = w.caller(&coach_app).await.1["account"]["id"].clone();
     let allows = async |token: &str, account: &Value, permission: &str, owner: &Value| {
         let q = json!({"account": account, "permission": permission, "owner": owner});
         w.api(token, "POST", "/v1/allows", q).await.1["allowed"]
@@ -493,7 +564,13 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
         json!({"label": "W", "roles": {"coach": {"label": "Coach", "can": ["entries:read"]}}});
     w.api("weight-token", "PUT", "/v1/manifest", with).await;
 
-    let id = sam.id_for("/grants/revoke").await.unwrap();
+    let on = async |browser: &mut Browser<'_>, id: &str| {
+        let page = browser.get(&format!("/person?id={id}")).await.body;
+        let (_, form) = page.split_once("action=\"/grants/revoke\"").unwrap();
+        let (_, id) = form.split_once("name=\"id\" value=\"").unwrap();
+        id.split('"').next().unwrap().to_string()
+    };
+    let id = on(&mut sam, coach_).await;
     assert_eq!(
         other.post("/grants/revoke", &[("id", &id)]).await.status,
         StatusCode::NOT_FOUND
@@ -505,21 +582,25 @@ async fn sharing_opens_one_persons_data_until_it_is_revoked() {
             .len(),
         1
     );
-    assert_eq!(
-        coach.id_for("/grants/revoke").await.unwrap(),
-        id,
-        "the coach can leave"
-    );
+    assert_eq!(on(&mut coach, &sam_).await, id, "the coach can leave");
     sam.post("/grants/revoke", &[("id", &id)]).await;
     assert!(!allows("weight-token", &coach_id, "entries:read", &sam_id).await);
     assert_eq!(w.caller(&coach_app).await.1["access"], json!([]));
 
-    assert_eq!(
-        sam.post("/shares", &[("role", "weight/admin")])
-            .await
-            .status,
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(w.ask(&sam_app, &coach_id, "admin", true).await, no);
+
+    // Disconnecting ends all of it, from either side.
+    w.ask(&sam_app, &coach_id, "coach", true).await;
+    let id = w.sharing(&coach_app).await.remove(0)["id"].clone();
+    w.answer(&coach_app, "accept", &id).await;
+    w.ask(&sam_app, &coach_id, "coach", false).await;
+    assert_eq!(w.sharing(&sam_app).await.len(), 2);
+    coach.post("/person/disconnect", &[("id", &sam_)]).await;
+    let me = w.caller(&coach_app).await.1;
+    assert_eq!(me["access"], json!([]));
+    assert!(!me["people"].to_string().contains("sam"));
+    assert_eq!(w.sharing(&coach_app).await, [] as [Value; 0]);
+    assert_eq!(w.ask(&sam_app, &coach_id, "coach", true).await, no);
 }
 
 #[tokio::test]
@@ -535,8 +616,10 @@ async fn a_deleted_account_is_gone_and_the_apps_are_told() {
     };
     let (sam_id, coach_id) = (id(&sam_app).await, id(&coach_app).await);
     let owner_id = id(&owner.app_session().await).await;
-    let link = sam.new_link("/shares", &[("role", "weight/coach")]).await;
-    coach.post("/share", &[("t", &link)]).await;
+    sam.connect(&mut coach).await;
+    w.ask(&sam_app, &json!(coach_id), "coach", true).await;
+    let asked = w.sharing(&coach_app).await.remove(0)["id"].clone();
+    w.answer(&coach_app, "accept", &asked).await;
     let deleted = async || {
         let (status, list) = w
             .api("weight-token", "GET", "/v1/deleted", Value::Null)
@@ -591,7 +674,7 @@ async fn a_deleted_account_is_gone_and_the_apps_are_told() {
         coach.dev_login("coach@x.com", "").await.status,
         StatusCode::FORBIDDEN
     );
-    assert!(owner.get("/").await.body.contains("People"));
+    assert!(owner.get("/").await.body.contains("All accounts"));
 }
 
 #[tokio::test]
@@ -756,5 +839,5 @@ async fn google_signs_the_owner_in() {
         (res.status, res.location.as_str()),
         (StatusCode::SEE_OTHER, "/share?t=x")
     );
-    assert!(owner.get("/").await.body.contains("People"));
+    assert!(owner.get("/").await.body.contains("All accounts"));
 }

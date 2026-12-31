@@ -43,9 +43,11 @@ pub fn router(server: &Server) -> Router {
         .route("/accounts/delete", get(show_delete).post(delete))
         .route("/accounts/disable", post(disable))
         .route("/accounts/enable", post(enable))
-        .route("/share", get(show_share).post(accept_share))
-        .route("/shares", post(create_share))
-        .route("/shares/withdraw", post(withdraw_share))
+        .route("/connect", get(show_connect).post(accept_connect))
+        .route("/links", post(create_link))
+        .route("/links/withdraw", post(withdraw_link))
+        .route("/person", get(show_person))
+        .route("/person/disconnect", post(disconnect))
         .route("/grants/revoke", post(revoke_grant))
         .fallback(|| async { Error::NotFound })
         .layer(DefaultBodyLimit::max(16 << 10))
@@ -300,8 +302,8 @@ struct Authorize {
 /// with a code the app trades for a session on the internal API, and with
 /// `state`, by which the app knows it asked.
 ///
-/// There is no consent page: every app here is ours, and an app learns a
-/// name and an id, never the email address.
+/// There is no consent page: every app here is ours, and an app learns names
+/// and ids, theirs and their connections', never an email address.
 async fn authorize(
     State(s): State<Server>,
     MaybeUser(user): MaybeUser,
@@ -473,40 +475,23 @@ async fn delete(
     Ok(cookies::clear_session(&s, page))
 }
 
-#[derive(Deserialize)]
-struct NewShare {
-    /// "app/role", one value so that the page needs no script to keep two
-    /// lists in step.
-    role: String,
-}
-
-async fn create_share(State(s): State<Server>, User(user): User, Form(f): Form<NewShare>) -> Page {
-    let manifests = manifests(&s).await?;
-    let chosen = f.role.split_once('/').and_then(|(app, role)| {
-        let manifest = manifests.get(app)?;
-        Some((app, role, manifest, manifest.roles.get(role)?))
-    });
-    let Some((app, name, manifest, role)) = chosen else {
-        return Err(Error::Bad("That isn't something you can share."));
-    };
-    let token =
-        s.db.create_share(user.id, app.into(), name.into(), (s.now)())
-            .await?;
+/// The only thing a link between people is for. What they then share, they ask
+/// for and agree to in each app, through the internal API.
+async fn create_link(State(s): State<Server>, User(user): User) -> Page {
+    let token = s.db.create_link(user.id, (s.now)()).await?;
     Ok(pages::NewLink {
         title: "Link ready",
-        text: format!(
-            "Whoever opens this link first becomes {} for your {}. \
-             They need an account here already.",
-            role.label, manifest.label
-        ),
-        link: s.link("/share", &token),
+        text: "Send this to someone who has an account here. It connects the two of you, and \
+               shares nothing by itself."
+            .into(),
+        link: s.link("/connect", &token),
     }
     .page())
 }
 
-const BAD_SHARE: &str = "This link has been used, withdrawn or has expired. Ask for a new one.";
+const BAD_LINK: &str = "This link has been used, withdrawn or has expired. Ask for a new one.";
 
-async fn show_share(
+async fn show_connect(
     State(s): State<Server>,
     MaybeUser(user): MaybeUser,
     Query(link): Query<Link>,
@@ -515,41 +500,44 @@ async fn show_share(
     let Some(user) = user else {
         return Ok(signin::login_then(&parts.uri.to_string()).into_response());
     };
-    let Some(share) = s.db.share(link.t.clone(), (s.now)()).await? else {
-        return Err(Error::Bad(BAD_SHARE));
+    let Some(from) = s.db.link(link.t.clone(), (s.now)()).await? else {
+        return Err(Error::Bad(BAD_LINK));
     };
-    if share.subject == user.id {
+    if from.id == user.id {
         return Err(Error::Bad(
-            "This is your own link. Send it to the person you want to share with.",
+            "This is your own link. Send it to the person you want to connect with.",
         ));
     }
-    let manifests = manifests(&s).await?;
-    // The app may have dropped the role since the link was made.
-    let labels = manifests
-        .get(&share.app)
-        .and_then(|m| Some((m.label.clone(), m.roles.get(&share.role)?.label.clone())));
-    let Some((app, role)) = labels else {
-        return Err(Error::Bad(BAD_SHARE));
-    };
-    Ok(pages::Offered {
-        from: share.subject_name,
-        app,
-        role,
+    Ok(pages::Connect {
+        from: from.name,
         token: link.t,
     }
     .page()
     .into_response())
 }
 
-async fn accept_share(State(s): State<Server>, User(user): User, Form(link): Form<Link>) -> Done {
-    match s.db.accept_share(link.t, user.id, (s.now)()).await? {
+async fn accept_connect(State(s): State<Server>, User(user): User, Form(link): Form<Link>) -> Done {
+    match s.db.accept_link(link.t, user.id, (s.now)()).await? {
         true => Ok(Redirect::to(HOME)),
-        false => Err(Error::Bad(BAD_SHARE)),
+        false => Err(Error::Bad(BAD_LINK)),
     }
 }
 
-async fn withdraw_share(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
-    found(s.db.withdraw_share(f.id, user.id).await?)
+async fn withdraw_link(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
+    found(s.db.withdraw_link(f.id, user.id).await?)
+}
+
+/// One person this account is connected with, and what they share.
+async fn show_person(State(s): State<Server>, User(user): User, Query(q): Query<Id>) -> Page {
+    let manifests = manifests(&s).await?;
+    let overview = s.db.overview(user, (s.now)()).await?;
+    pages::Person::new(&q.id, overview, &manifests)
+        .map(|p| p.page())
+        .ok_or(Error::NotFound)
+}
+
+async fn disconnect(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
+    found(s.db.disconnect(user.id, f.id).await?)
 }
 
 async fn revoke_grant(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {

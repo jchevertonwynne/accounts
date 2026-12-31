@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% import "items.html" as list %}
+{% block title %}{{ name }}{% endblock %}
+{% block main %}
+<section>
+	<h1>{{ name }}</h1>
+	{% if given.is_empty() && received.is_empty() %}<p>You don't share anything yet.</p>{% endif %}
+	{% if !given.is_empty() %}
+	<h3>What {{ name }} is for you</h3>
+	{% call list::items(given, "/grants/revoke", "Remove") %}{% endcall %}
+	{% endif %}
+	{% if !received.is_empty() %}
+	<h3>What you are for {{ name }}</h3>
+	{% call list::items(received, "/grants/revoke", "Leave") %}{% endcall %}
+	{% endif %}
+	<p class="after">To share something with {{ name }}, or ask to see theirs, open the app it's in.</p>
+</section>
+<section>
+	<h2>Disconnect</h2>
+	<p>This ends everything you share here, both ways. Nothing saved is deleted.</p>
+	<form method="post" action="/person/disconnect">
+		<input type="hidden" name="id" value="{{ id }}">
+		<div class="row"><button class="quiet">Disconnect</button><a class="button quiet" href="/">Back</a></div>
+	</form>
+</section>
+{% endblock %}

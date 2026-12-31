@@ -14,10 +14,13 @@ stays in each app, filed under the account's id.
 - **Accounts are by invitation.** The owner makes a link, which works once,
   within 7 days. Anyone else who signs in is told they need one, and nothing
   about them is stored.
-- **People share with each other, per app.** Someone makes a link offering a
-  role, such as weight-tracker's "coach", and whoever accepts it gets that role
-  over their data. Either side can end it. It needs an existing account, so
-  only the owner decides who joins.
+- **People connect once, then share per app.** Whoever accepts an invite is
+  connected with the owner. Any other two people connect with a link one sends
+  the other. Connecting shares nothing. After that, in each app, either can ask
+  for a role, such as weight-tracker's "coach", over the other's data or for the
+  other to have it over theirs, and it takes effect when the other says yes.
+  Asking and answering is in the apps. This site shows what is shared, and can
+  end it, or the connection and everything with it.
 - **Apps declare their own roles and settings.** This service stores them and
   gives them no meaning.
 
@@ -77,6 +80,9 @@ sees only its own sessions, settings and grants.
 | `POST /v1/caller` | `{token}` → the caller, or 404 once the session has ended |
 | `POST /v1/allows` | `{account, permission, owner}` → `{allowed}`, for something an app does with nobody there, such as a reminder |
 | `GET /v1/deleted` | → `{accounts}`, the id of every deleted account, whose data the app must delete |
+| `POST /v1/sharing` | `{token}` → `{roles, people, sharing}`: what the caller shares in this app, and is waiting to |
+| `POST /v1/sharing/ask` | `{token, account, role, give}` → ask someone they are connected with. `give` is for the role to be over the caller's data |
+| `POST /v1/sharing/accept` · `/end` | `{token, id}` → agree to one line of `sharing`, or end, refuse or withdraw it. 409 if it has changed |
 | `PUT /v1/settings` | `{token, settings}` → replace that account's settings |
 | `POST /v1/sign-out` | `{token}` → end the app's session |
 | `GET /backup.db` | the database, for the backup job's own token |
@@ -106,6 +112,7 @@ A caller:
   "account": { "id": "9f2c…", "name": "Alex" },
   "owner": false,
   "settings": { "unit": "kg" },
+  "people": [{ "id": "41ab…", "name": "Sam" }, { "id": "7d03…", "name": "Jo" }],
   "access": [
     { "account": { "id": "41ab…", "name": "Sam" }, "role": "coach", "can": ["entries:read"] }
   ],
@@ -113,8 +120,9 @@ A caller:
 }
 ```
 
-`access` lists the other people whose data the caller may use in this app. An
-app is never told anyone's email address.
+`access` lists the other people whose data the caller may use in this app.
+`people` is everyone they are connected with, for an app that has things to share
+one at a time, as `list` does; it opens nothing by itself. An app is never told anyone's email address.
 
 ## Running it
 

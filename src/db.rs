@@ -119,9 +119,54 @@ CREATE TABLE deleted (
 ) STRICT;
 ";
 
+/// Who knows whom, and roles waiting for a yes. Before this, a role was offered
+/// by a link of its own; those links are dropped, and whoever had shared with
+/// each other is connected. So is everyone with the owner, who invited them.
+const CONNECTIONS: &str = "
+CREATE TABLE connections (
+	a          TEXT    NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+	b          TEXT    NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (a, b),
+	CHECK (a < b) -- each pair once
+) STRICT;
+CREATE INDEX idx_connections_b ON connections (b);
+INSERT INTO connections
+	SELECT min(subject, grantee), max(subject, grantee), min(created_at) FROM grants GROUP BY 1, 2;
+INSERT OR IGNORE INTO connections
+	SELECT min(o.id, x.id), max(o.id, x.id), x.created_at
+	FROM accounts o JOIN accounts x ON x.owner = 0 WHERE o.owner = 1;
+
+-- Links that connect whoever uses one with its account. Deleted when used or
+-- withdrawn.
+CREATE TABLE links (
+	id         TEXT    PRIMARY KEY,
+	token_hash TEXT    NOT NULL UNIQUE,
+	account_id TEXT    NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+	expires_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_links_account ON links (account_id);
+DROP TABLE shares;
+
+-- A grant that one side has asked for and the other has not agreed to.
+CREATE TABLE requests (
+	id         TEXT    PRIMARY KEY,
+	app        TEXT    NOT NULL,
+	subject    TEXT    NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+	grantee    TEXT    NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+	role       TEXT    NOT NULL,
+	asker      TEXT    NOT NULL,
+	created_at INTEGER NOT NULL,
+	UNIQUE (app, subject, grantee),
+	CHECK (subject <> grantee AND asker IN (subject, grantee))
+) STRICT;
+CREATE INDEX idx_requests_subject ON requests (subject);
+CREATE INDEX idx_requests_grantee ON requests (grantee);
+";
+
 /// A step that has shipped is never edited; a change is a new one at the end.
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(SCHEMA), M::up(DELETED)])
+    Migrations::new(vec![M::up(SCHEMA), M::up(DELETED), M::up(CONNECTIONS)])
 }
 
 const MINUTE: i64 = 60;
@@ -162,7 +207,7 @@ pub enum SignIn {
     Disabled,
 }
 
-/// An unused invite or share link.
+/// An unused invite.
 #[derive(Debug, PartialEq)]
 pub struct Invite {
     pub id: String,
@@ -170,46 +215,72 @@ pub struct Invite {
     pub expires_at: i64,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct Share {
-    pub id: String,
-    pub app: String,
-    pub subject: String,
-    pub subject_name: String,
-    pub role: String,
-    pub expires_at: i64,
-}
-
-fn share(r: &Row) -> rusqlite::Result<Share> {
-    Ok(Share {
-        id: r.get("id")?,
-        app: r.get("app")?,
-        subject: r.get("subject")?,
-        subject_name: r.get("subject_name")?,
-        role: r.get("role")?,
-        expires_at: r.get("expires_at")?,
-    })
-}
-
-/// A grant as one side of it sees it: `other` is the person on the other end.
+/// A role over `subject`'s data in `app`, given to `grantee`.
 #[derive(Debug, PartialEq)]
 pub struct Grant {
     pub id: String,
     pub app: String,
     pub role: String,
-    pub other: String,
+    pub subject: String,
+    pub grantee: String,
 }
 
-/// Everything the account page shows.
+fn grant(r: &Row) -> rusqlite::Result<Grant> {
+    Ok(Grant {
+        id: r.get("id")?,
+        app: r.get("app")?,
+        role: r.get("role")?,
+        subject: r.get("subject")?,
+        grantee: r.get("grantee")?,
+    })
+}
+
+fn person(r: &Row) -> rusqlite::Result<Person> {
+    Ok(Person {
+        id: r.get("id")?,
+        name: r.get("name")?,
+    })
+}
+
+/// A link to connect with someone, that has not been used.
+pub struct ConnectLink {
+    pub id: String,
+    pub expires_at: i64,
+}
+
+/// Everything the account pages show.
 pub struct Overview {
-    /// Who can see this account's data.
-    pub given: Vec<Grant>,
-    /// Whose data this account can see.
-    pub received: Vec<Grant>,
-    pub shares: Vec<Share>,
+    /// Everyone this account is connected with, by name.
+    pub people: Vec<Person>,
+    /// Both ways: what it has given and what it was given.
+    pub grants: Vec<Grant>,
+    pub links: Vec<ConnectLink>,
     /// The owner's alone; empty for anyone else.
     pub accounts: Vec<Account>,
     pub invites: Vec<Invite>,
+}
+
+/// Something two people share in one app, or that one has asked the other for,
+/// as one of them sees it.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Shared {
+    pub id: String,
+    /// The other one.
+    pub person: Person,
+    pub role: String,
+    /// Whether it is over the viewer's own data.
+    pub give: bool,
+    pub state: State,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    On,
+    /// The viewer asked, and has no answer.
+    Asked,
+    /// The other one asked, and it is the viewer's to answer.
+    Asking,
 }
 
 /// What an app is told about the person behind a session.
@@ -220,12 +291,15 @@ pub struct Caller {
     /// to; it carries no right to anybody else's.
     pub owner: bool,
     pub settings: Map<String, Value>,
+    /// Everyone they are connected with, whom an app may offer to share
+    /// something of its own with. It opens nothing.
+    pub people: Vec<Person>,
     /// The other accounts whose data in this app the caller may use, and how.
     pub access: Vec<Access>,
     pub expires_at: i64,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Person {
     pub id: String,
     pub name: String,
@@ -515,73 +589,176 @@ impl Db {
         .await
     }
 
-    /// Returns the secret for a link that offers `role` over `subject`'s data
-    /// in `app`.
-    pub async fn create_share(
-        &self,
-        subject: String,
-        app: String,
-        role: String,
-        now: i64,
-    ) -> Result<String> {
-        self.run("db.CreateShare", move |c| {
+    /// Returns the secret for a link that connects `account` with whoever uses
+    /// it.
+    pub async fn create_link(&self, account: String, now: i64) -> Result<String> {
+        self.run("db.CreateLink", move |c| {
             let token = secret::token();
             c.execute(
-                "INSERT INTO shares (id, token_hash, app, subject, role, expires_at)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                params![
-                    secret::id(),
-                    secret::hash(&token),
-                    app,
-                    subject,
-                    role,
-                    now + LINK_LIFE
-                ],
+                "INSERT INTO links (id, token_hash, account_id, expires_at) VALUES (?, ?, ?, ?)",
+                params![secret::id(), secret::hash(&token), account, now + LINK_LIFE],
             )?;
             Ok(token)
         })
         .await
     }
 
-    pub async fn share(&self, token: String, now: i64) -> Result<Option<Share>> {
-        self.run("db.GetShare", move |c| Ok(find_share(c, &token, now)?))
+    /// Whose link it is.
+    pub async fn link(&self, token: String, now: i64) -> Result<Option<Person>> {
+        self.run("db.GetLink", move |c| Ok(find_link(c, &token, now)?))
             .await
     }
 
-    /// Uses up a share link. False if it is not one `grantee` can use, which
+    /// Uses up a link. False if it is not one `account` can use, which
     /// includes their own.
-    pub async fn accept_share(&self, token: String, grantee: String, now: i64) -> Result<bool> {
-        self.run("db.AcceptShare", move |c| {
-            let Some(share) = find_share(c, &token, now)?.filter(|s| s.subject != grantee) else {
+    pub async fn accept_link(&self, token: String, account: String, now: i64) -> Result<bool> {
+        self.run("db.AcceptLink", move |c| {
+            let Some(from) = find_link(c, &token, now)?.filter(|p| p.id != account) else {
                 return Ok(false);
             };
-            c.execute("DELETE FROM shares WHERE id = ?", [&share.id])?;
-            // One role per person per app: the newest link is what the
-            // subject last meant.
             c.execute(
-                "INSERT INTO grants (id, app, subject, grantee, role, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (app, subject, grantee) DO UPDATE SET role = excluded.role",
-                params![
-                    secret::id(),
-                    share.app,
-                    share.subject,
-                    grantee,
-                    share.role,
-                    now
-                ],
+                "DELETE FROM links WHERE token_hash = ?",
+                [secret::hash(&token)],
+            )?;
+            connect(c, &from.id, &account, now)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    pub async fn withdraw_link(&self, id: String, account: String) -> Result<bool> {
+        self.run("db.WithdrawLink", move |c| {
+            Ok(c.execute(
+                "DELETE FROM links WHERE id = ? AND account_id = ?",
+                [id, account],
+            )? > 0)
+        })
+        .await
+    }
+
+    /// Ends a connection from either side, and with it every role either gave
+    /// the other or was asked for.
+    pub async fn disconnect(&self, account: String, other: String) -> Result<bool> {
+        self.run("db.Disconnect", move |c| {
+            for table in ["grants", "requests"] {
+                c.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE (subject = ?1 AND grantee = ?2)
+                             OR (subject = ?2 AND grantee = ?1)"
+                    ),
+                    [&account, &other],
+                )?;
+            }
+            Ok(c.execute(
+                "DELETE FROM connections WHERE a = min(?1, ?2) AND b = max(?1, ?2)",
+                [account, other],
+            )? > 0)
+        })
+        .await
+    }
+
+    /// Asks the other side of `g`, whose id is ignored, to agree to it.
+    /// Replaces what either had asked before about the same app and data.
+    /// False if the two are not connected.
+    pub async fn ask(&self, g: Grant, asker: String, now: i64) -> Result<bool> {
+        self.run("db.Ask", move |c| {
+            let connected: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM connections WHERE a = min(?1, ?2) AND b = max(?1, ?2))",
+                [&g.subject, &g.grantee],
+                |r| r.get(0),
+            )?;
+            if !connected {
+                return Ok(false);
+            }
+            // A new row, not a changed one: someone agreeing to the page they
+            // have open must not agree to a role swapped in since.
+            c.execute(
+                "DELETE FROM requests WHERE app = ? AND subject = ? AND grantee = ?",
+                [&g.app, &g.subject, &g.grantee],
+            )?;
+            c.execute(
+                "INSERT INTO requests (id, app, subject, grantee, role, asker, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![secret::id(), g.app, g.subject, g.grantee, g.role, asker, now],
             )?;
             Ok(true)
         })
         .await
     }
 
-    pub async fn withdraw_share(&self, id: String, subject: String) -> Result<bool> {
-        self.run("db.WithdrawShare", move |c| {
-            Ok(c.execute(
-                "DELETE FROM shares WHERE id = ? AND subject = ?",
-                [id, subject],
-            )? > 0)
+    /// Agrees to a request in `app`. Only whoever was asked can.
+    pub async fn accept(&self, app: String, id: String, account: String, now: i64) -> Result<bool> {
+        self.run("db.AcceptRequest", move |c| {
+            let asked = c
+                .query_row(
+                    "DELETE FROM requests
+                     WHERE id = ?1 AND app = ?3 AND asker <> ?2 AND (subject = ?2 OR grantee = ?2)
+                     RETURNING *",
+                    [id, account, app],
+                    grant,
+                )
+                .optional()?;
+            let Some(g) = asked else {
+                return Ok(false);
+            };
+            // One role per person per app: the newest is what they last meant.
+            c.execute(
+                "INSERT INTO grants (id, app, subject, grantee, role, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (app, subject, grantee) DO UPDATE SET role = excluded.role",
+                params![secret::id(), g.app, g.subject, g.grantee, g.role, now],
+            )?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Ends one line of [`Db::sharing`], from either side: a role, a no to
+    /// being asked for one, or a change of mind.
+    pub async fn end_sharing(&self, app: String, id: String, account: String) -> Result<bool> {
+        self.run("db.EndSharing", move |c| {
+            let mut ended = 0;
+            for table in ["grants", "requests"] {
+                ended += c.execute(
+                    &format!(
+                        "DELETE FROM {table}
+                         WHERE id = ?1 AND app = ?3 AND (subject = ?2 OR grantee = ?2)"
+                    ),
+                    [&id, &account, &app],
+                )?;
+            }
+            Ok(ended > 0)
+        })
+        .await
+    }
+
+    /// What `account` shares in `app`, and has asked for or been asked for.
+    pub async fn sharing(&self, app: String, account: String) -> Result<Vec<Shared>> {
+        self.run("db.Sharing", move |c| {
+            Ok(c.prepare(
+                "SELECT s.id AS sid, s.role, s.subject = ?2 AS give, s.asker, x.id, x.name
+                 FROM (SELECT id, app, subject, grantee, role, NULL AS asker FROM grants
+                       UNION ALL
+                       SELECT id, app, subject, grantee, role, asker FROM requests) s
+                 JOIN accounts x ON x.id = iif(s.subject = ?2, s.grantee, s.subject)
+                 WHERE s.app = ?1 AND (s.subject = ?2 OR s.grantee = ?2)
+                   AND x.disabled_at IS NULL
+                 ORDER BY s.asker IS NULL, x.name COLLATE NOCASE, x.id, give DESC",
+            )?
+            .query_map([&app, &account], |r| {
+                Ok(Shared {
+                    id: r.get("sid")?,
+                    person: person(r)?,
+                    role: r.get("role")?,
+                    give: r.get("give")?,
+                    state: match r.get::<_, Option<String>>("asker")? {
+                        None => State::On,
+                        Some(asker) if asker == account => State::Asked,
+                        Some(_) => State::Asking,
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
         })
         .await
     }
@@ -599,30 +776,28 @@ impl Db {
 
     pub async fn overview(&self, account_: Account, now: i64) -> Result<Overview> {
         self.run("db.Overview", move |c| {
-            let grants = |mine: &str, other: &str| -> rusqlite::Result<Vec<Grant>> {
-                c.prepare(&format!(
-                    "SELECT g.id, g.app, g.role, a.name FROM grants g
-                     JOIN accounts a ON a.id = g.{other}
-                     WHERE g.{mine} = ? ORDER BY g.app, a.name"
-                ))?
-                .query_map([&account_.id], |r| {
-                    Ok(Grant {
-                        id: r.get(0)?,
-                        app: r.get(1)?,
-                        role: r.get(2)?,
-                        other: r.get(3)?,
-                    })
-                })?
-                .collect()
-            };
             let mut overview = Overview {
-                given: grants("subject", "grantee")?,
-                received: grants("grantee", "subject")?,
-                shares: c
-                    .prepare(&format!(
-                        "{SELECT_SHARE} WHERE s.subject = ? AND s.expires_at > ? ORDER BY s.expires_at"
-                    ))?
-                    .query_map(params![account_.id, now], share)?
+                people: c
+                    .prepare(&format!("{SELECT_PEOPLE} {BY_NAME}"))?
+                    .query_map([&account_.id], person)?
+                    .collect::<rusqlite::Result<_>>()?,
+                grants: c
+                    .prepare(
+                        "SELECT * FROM grants WHERE subject = ?1 OR grantee = ?1 ORDER BY app",
+                    )?
+                    .query_map([&account_.id], grant)?
+                    .collect::<rusqlite::Result<_>>()?,
+                links: c
+                    .prepare(
+                        "SELECT id, expires_at FROM links WHERE account_id = ? AND expires_at > ?
+                         ORDER BY expires_at",
+                    )?
+                    .query_map(params![account_.id, now], |r| {
+                        Ok(ConnectLink {
+                            id: r.get(0)?,
+                            expires_at: r.get(1)?,
+                        })
+                    })?
                     .collect::<rusqlite::Result<_>>()?,
                 accounts: vec![],
                 invites: vec![],
@@ -845,7 +1020,7 @@ impl Db {
 
 /// What nobody can use any more.
 fn purge(c: &Connection, now: i64) -> rusqlite::Result<()> {
-    for table in ["codes", "sessions", "invites", "shares"] {
+    for table in ["codes", "sessions", "invites", "links"] {
         c.execute(&format!("DELETE FROM {table} WHERE expires_at <= ?"), [now])?;
     }
     Ok(())
@@ -901,19 +1076,32 @@ fn accept_invite(
         "INSERT INTO accounts (id, email, name, created_at) VALUES (?, ?, ?, ?)",
         params![id, email, invite.name, now],
     )?;
+    let owner: String = c.query_row("SELECT id FROM accounts WHERE owner = 1", [], |r| r.get(0))?;
+    connect(c, &owner, &id, now)?;
     Ok(Some(id))
 }
 
-const SELECT_SHARE: &str =
-    "SELECT s.*, a.name AS subject_name FROM shares s JOIN accounts a ON a.id = s.subject";
+/// Everyone connected with account ?1.
+const SELECT_PEOPLE: &str = "SELECT x.id, x.name FROM connections k
+     JOIN accounts x ON x.id = iif(k.a = ?1, k.b, k.a)
+     WHERE (k.a = ?1 OR k.b = ?1)";
+const BY_NAME: &str = "ORDER BY x.name COLLATE NOCASE, x.id";
 
-fn find_share(c: &Connection, token: &str, now: i64) -> rusqlite::Result<Option<Share>> {
+fn connect(c: &Connection, one: &str, other: &str, now: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO connections (a, b, created_at) VALUES (min(?1, ?2), max(?1, ?2), ?3)
+         ON CONFLICT DO NOTHING",
+        params![one, other, now],
+    )?;
+    Ok(())
+}
+
+fn find_link(c: &Connection, token: &str, now: i64) -> rusqlite::Result<Option<Person>> {
     c.query_row(
-        &format!(
-            "{SELECT_SHARE} WHERE s.token_hash = ? AND s.expires_at > ? AND a.disabled_at IS NULL"
-        ),
+        "SELECT a.id, a.name FROM links l JOIN accounts a ON a.id = l.account_id
+         WHERE l.token_hash = ? AND l.expires_at > ? AND a.disabled_at IS NULL",
         params![secret::hash(token), now],
-        share,
+        person,
     )
     .optional()
 }
@@ -979,7 +1167,14 @@ fn find_caller(c: &Connection, app: &str, token: &str, now: i64) -> Result<Optio
             Some(Access { account, role, can })
         })
         .collect();
+    let people = c
+        .prepare(&format!(
+            "{SELECT_PEOPLE} AND x.disabled_at IS NULL {BY_NAME}"
+        ))?
+        .query_map([&account.id], person)?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Some(Caller {
+        people,
         account,
         owner,
         settings: manifest.resolve_settings(settings),
@@ -1042,6 +1237,29 @@ mod tests {
         );
 
         assert!(!db.set_disabled(owner.id, true, 0).await.unwrap());
+    }
+
+    #[test]
+    fn people_from_before_connections_are_connected() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut c, 2).unwrap();
+        c.execute_batch(
+            "INSERT INTO accounts (id, email, name, owner, created_at) VALUES
+                 ('m', 'm', 'Me', 1, 0), ('a', 'a', 'A', 0, 0), ('z', 'z', 'Z', 0, 0);
+             INSERT INTO grants VALUES
+                 ('1', 'w', 'z', 'a', 'coach', 5), ('2', 'p', 'a', 'z', 'coach', 6);",
+        )
+        .unwrap();
+        migrations().to_latest(&mut c).unwrap();
+        let pairs: Vec<(String, String)> = c
+            .prepare("SELECT a, b FROM connections ORDER BY a, b")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let want = [("a", "m"), ("a", "z"), ("m", "z")];
+        assert_eq!(pairs, want.map(|(a, b)| (a.to_string(), b.to_string())));
     }
 
     #[tokio::test]
