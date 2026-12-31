@@ -42,4 +42,5 @@ li form { display: flex; align-items: center; gap: .75rem; }
 .plain li { display: list-item; border: 0; padding: .125rem 0; }
 .actions { margin-top: .75rem; }
 .after { margin: 1rem 0 0; }
+[hidden] { display: none !important; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }

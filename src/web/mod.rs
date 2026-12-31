@@ -29,6 +29,7 @@ pub fn router(server: &Server) -> Router {
     let site = Router::new()
         .route("/", get(home))
         .route("/style.css", get(stylesheet))
+        .route("/copy.js", get(copy_script))
         .route("/login", get(signin::login))
         .route("/auth/google/callback", get(signin::google_callback))
         .route("/dev/login", post(signin::dev_login))
@@ -117,11 +118,11 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
     // and goes on to an app on another port.
     let csp = match &*s.login {
         Login::Google(_) => {
-            "default-src 'none'; style-src 'self'; form-action 'self'; \
+            "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; \
              frame-ancestors 'none'; base-uri 'none'"
         }
         Login::Dev => {
-            "default-src 'none'; style-src 'self'; form-action 'self' http://localhost:*; \
+            "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self' http://localhost:*; \
              frame-ancestors 'none'; base-uri 'none'"
         }
     };
@@ -164,6 +165,16 @@ async fn stylesheet() -> impl IntoResponse {
             (header::CACHE_CONTROL, "public, max-age=300"),
         ],
         include_str!("../../static/style.css"),
+    )
+}
+
+async fn copy_script() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        include_str!("../../static/copy.js"),
     )
 }
 

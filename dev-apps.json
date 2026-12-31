@@ -6,6 +6,13 @@
     ],
     "token_sha256": "e18468a8e49271d484ca366147ad3bf9efffdb1b602126108cd77f88d6533fe1"
   },
+  "list": {
+    "url": "http://localhost:8094/",
+    "redirect_uris": [
+      "http://localhost:8094/auth/callback"
+    ],
+    "token_sha256": "ced004678f9110f41c97e646b48c1dce3000952ea26bd3765c86c8f538337645"
+  },
   "warmups": {
     "url": "http://localhost:8097/",
     "redirect_uris": [
