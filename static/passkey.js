@@ -11,8 +11,25 @@
 		return btoa(chars).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 	};
 
+	// What a person's answer, rather than something broken, is reported as.
+	const ANSWERS = ['NotAllowedError', 'AbortError', 'InvalidStateError'];
+
+	// A password manager's extension answers by putting its own function in the
+	// way of the browser's. Bitwarden's does so in Firefox for Android too, where
+	// it then fails, having no way to open its window. The browser's own is still
+	// there underneath, and can offer whatever the phone has, Bitwarden's app
+	// included.
+	const ask = async (how, options) => {
+		try {
+			return await navigator.credentials[how](options);
+		} catch (err) {
+			if (!Object.hasOwn(navigator.credentials, how) || ANSWERS.includes(err?.name)) throw err;
+			return CredentialsContainer.prototype[how].call(navigator.credentials, options);
+		}
+	};
+
 	const make = async (d) => {
-		const made = await navigator.credentials.create({
+		const made = await ask('create', {
 			publicKey: {
 				challenge: bytes(d.challenge),
 				rp: { id: d.rp, name: 'Accounts' },
@@ -32,7 +49,7 @@
 	};
 
 	const use = async (d) => {
-		const used = await navigator.credentials.get({
+		const used = await ask('get', {
 			publicKey: { challenge: bytes(d.challenge), rpId: d.rp, userVerification: 'required' },
 		});
 		return {
@@ -46,9 +63,9 @@
 	const why = (err) => {
 		// The browser does not say whether they changed their mind, it took too
 		// long, or there was no passkey to use.
-		if (err.name === 'NotAllowedError' || err.name === 'AbortError') return 'No passkey was used. You can try again.';
-		if (err.name === 'InvalidStateError') return 'This device already has a passkey for your account. Sign in with it.';
-		return "This browser couldn't do that. Try Chrome or Safari.";
+		if (err?.name === 'NotAllowedError' || err?.name === 'AbortError') return 'No passkey was used. You can try again.';
+		if (err?.name === 'InvalidStateError') return 'This device already has a passkey for your account. Sign in with it.';
+		return `This browser couldn't do that. Try another one. (${err?.name || 'Unknown error'})`;
 	};
 
 	for (const form of document.querySelectorAll('form.passkey')) {
