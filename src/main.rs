@@ -9,6 +9,7 @@ mod apps;
 mod audit;
 mod db;
 mod google;
+mod notify;
 mod passkey;
 mod secret;
 #[cfg(test)]
@@ -83,6 +84,7 @@ pub struct Server {
     pub apps: Arc<Registry>,
     pub login: Arc<Login>,
     pub passkeys: Arc<passkey::Passkeys>,
+    pub push: notify::Push,
     pub public_url: Arc<Url>,
     pub backup_token: Arc<str>,
 }
@@ -131,6 +133,11 @@ async fn serve(args: Args) -> Result<()> {
     let db = tokio::task::spawn_blocking(move || Db::open(path))
         .await?
         .context("open database")?;
+    let key = {
+        let path = args.db.with_extension("push-key");
+        tokio::task::spawn_blocking(move || notify::key(&path)).await??
+    };
+    let push = notify::Push::new(&key, args.public_url.as_str())?;
     let now = || jiff::Timestamp::now().as_second();
     db.seed_owner(&args.owner_email, now()).await?;
 
@@ -139,10 +146,12 @@ async fn serve(args: Args) -> Result<()> {
         now: Arc::new(now),
         apps: Arc::new(apps),
         login: Arc::new(login),
+        push,
         passkeys: Arc::new(passkey::Passkeys::new(&args.public_url)),
         public_url: Arc::new(args.public_url),
         backup_token: backup_token.into(),
     };
+    notify::spawn(server.clone());
     tokio::try_join!(
         homelab::serve::run(args.addr, web::router(&server)),
         homelab::serve::run(args.internal_addr, api::router(&server)),

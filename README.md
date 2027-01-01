@@ -38,6 +38,26 @@ claims the account. From then on it belongs to that Google login, and the flag
 is ignored: changing it hands nothing over. Until it is claimed, a wrong address
 can be corrected by restarting with the right one.
 
+## Notifications
+
+A phone or browser is turned on once, on this site, and is told about every app.
+What happens here (someone joins, asks to share or says yes; a passkey or
+sign-in link is made) is on by default, and anything an app sends is off until
+chosen.
+
+An app lists its kinds of notice in its manifest, and sends one with
+`POST /v1/notify`, naming whose data it is about and not whom to tell: a notice
+that `needs` a permission goes to whoever has it over that person's data, and one
+that does not, to the person. `{name}` in the text becomes their name, which the
+app does not have.
+
+The key that signs them is made on the first start and kept beside the database,
+as `accounts.push-key`. It and the phones are left out of the backups, so after
+restoring one, people turn notifications on again. Signing out turns them off on
+that browser.
+
+An iPhone only allows them from a page added to its Home Screen.
+
 ## The history
 
 Every change to who can get in and who can see what is kept: invites,
@@ -102,6 +122,7 @@ sees only its own sessions, settings and grants.
 | `POST /v1/token` | `{code, code_verifier, redirect_uri}` → `{token, caller}` |
 | `POST /v1/caller` | `{token}` → the caller, or 404 once the session has ended |
 | `POST /v1/allows` | `{account, permission, owner}` → `{allowed}`, for something an app does with nobody there, such as a reminder |
+| `POST /v1/notify` | `{kind, about, title, body, path}` → tell whoever wants to know something about the account `about`; see [Notifications](#notifications) |
 | `POST /v1/owns` | `{token, emails}` → `{emails}`, those of them the caller signs in with, for an app with something filed under addresses from before it had accounts |
 | `GET /v1/deleted` | → `{accounts}`, the id of every deleted account, whose data the app must delete |
 | `POST /v1/sharing` | `{token}` → `{roles, people, sharing}`: what the caller shares in this app, and is waiting to |
@@ -122,6 +143,9 @@ A manifest:
   },
   "settings": {
     "unit": { "type": "string", "enum": ["kg", "lb"], "default": "kg" }
+  },
+  "notices": {
+    "client-quiet": { "label": "A client hasn't weighed in for 3 days", "needs": "entries:read" }
   }
 }
 ```

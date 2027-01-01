@@ -259,21 +259,30 @@ pub struct Query {
     pub now: i64,
 }
 
+const SELECT: &str = "SELECT e.*, a.name AS actor_name, o.name AS other_name,
+        (SELECT x.name FROM events j JOIN accounts x ON x.id = j.actor
+         WHERE j.invite = e.invite AND j.what ->> 'kind' = 'joined') AS joined_name
+     FROM events e
+     LEFT JOIN accounts a ON a.id = e.actor
+     LEFT JOIN accounts o ON o.id = e.other";
+
+/// Every entry since `id`, oldest first.
+pub fn after(c: &Connection, id: i64) -> rusqlite::Result<Vec<Event>> {
+    c.prepare(&format!("{SELECT} WHERE e.id > ? ORDER BY e.id"))?
+        .query_map([id], event)?
+        .collect()
+}
+
 /// Newest first.
 pub fn list(c: &Connection, q: &Query) -> rusqlite::Result<Vec<Event>> {
-    c.prepare(
-        "SELECT e.*, a.name AS actor_name, o.name AS other_name,
-                (SELECT x.name FROM events j JOIN accounts x ON x.id = j.actor
-                 WHERE j.invite = e.invite AND j.what ->> 'kind' = 'joined') AS joined_name
-         FROM events e
-         LEFT JOIN accounts a ON a.id = e.actor
-         LEFT JOIN accounts o ON o.id = e.other
+    c.prepare(&format!(
+        "{SELECT}
          WHERE e.expires_at > ?1
            AND (?2 IS NULL OR e.actor = ?2 OR e.other = ?2)
            AND (?3 IS NULL OR e.actor = ?3 OR e.other = ?3)
            AND (?4 IS NULL OR e.id < ?4)
-         ORDER BY e.id DESC LIMIT ?5",
-    )?
+         ORDER BY e.id DESC LIMIT ?5"
+    ))?
     .query_map(params![q.now, q.of, q.with, q.before, q.limit], event)?
     .collect()
 }

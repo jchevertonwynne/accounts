@@ -19,6 +19,7 @@ use crate::Server;
 use crate::apps::Manifest;
 use crate::audit::By;
 use crate::db::{Asked, Caller, Grant, Person, Shared};
+use crate::notify;
 
 /// The name of the app that is calling.
 #[derive(Clone)]
@@ -30,6 +31,7 @@ pub fn router(server: &Server) -> Router {
         .route("/v1/token", post(token))
         .route("/v1/caller", post(caller))
         .route("/v1/allows", post(allows))
+        .route("/v1/notify", post(notify_about))
         .route("/v1/owns", post(owns))
         .route("/v1/deleted", get(deleted))
         .route("/v1/sharing", post(sharing))
@@ -170,6 +172,46 @@ async fn allows(
 ) -> Result<Json<Value>, Error> {
     let allowed = s.db.allows(app, q.account, q.permission, q.owner).await?;
     Ok(Json(json!({ "allowed": allowed })))
+}
+
+#[derive(Deserialize)]
+struct Notify {
+    kind: String,
+    about: String,
+    title: String,
+    body: String,
+    path: String,
+}
+
+/// Tells people something about an account's data, with nobody there. The app
+/// says whose and what, and not whom to tell, and hears nothing of who was.
+async fn notify_about(
+    State(s): State<Server>,
+    Extension(Me(app)): Extension<Me>,
+    Json(q): Json<Notify>,
+) -> Result<StatusCode, Error> {
+    let refuse = |msg: &str| Error::Refused(StatusCode::UNPROCESSABLE_ENTITY, msg.into());
+    if q.title.is_empty() || q.title.chars().count() > 120 || q.body.chars().count() > 300 {
+        return Err(refuse(
+            "a title is 1 to 120 characters, and a body up to 300",
+        ));
+    }
+    let base = s.apps.get(&app).map(|a| a.url.clone());
+    let base = base.ok_or_else(|| refuse("not a known app"))?;
+    let url = base.join(&q.path).ok();
+    let url = url.filter(|u| u.origin() == base.origin());
+    let url = url.ok_or_else(|| refuse("path is not one in the app"))?;
+    let audience = s.db.audience(app, q.kind, q.about).await?;
+    let (name, to) = audience.ok_or_else(|| refuse("no such notice in the manifest"))?;
+    let named = |text: String| text.replace("{name}", &name);
+    let message = notify::Message {
+        title: named(q.title),
+        body: named(q.body),
+        url: url.into(),
+        urgent: false,
+    };
+    notify::send(&s, to, &message);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

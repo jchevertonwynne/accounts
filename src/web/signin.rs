@@ -274,7 +274,7 @@ pub async fn recover(
 }
 
 /// What to call a passkey made in this browser, for telling it from the rest.
-fn device(headers: &HeaderMap) -> &'static str {
+pub fn device(headers: &HeaderMap) -> &'static str {
     let agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())

@@ -95,6 +95,19 @@ pub struct Manifest {
     pub roles: BTreeMap<String, Role>,
     #[serde(default)]
     pub settings: BTreeMap<String, Setting>,
+    #[serde(default)]
+    pub notices: BTreeMap<String, Notice>,
+}
+
+/// A kind of notification the app sends, which people choose to get or not.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notice {
+    pub label: String,
+    /// The permission over somebody's data it takes to be told about them;
+    /// without one, it is for people about themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,6 +165,12 @@ impl Manifest {
         check_label(&self.label)?;
         ensure!(self.roles.len() <= MAX_DECLARED, "too many roles");
         ensure!(self.settings.len() <= MAX_DECLARED, "too many settings");
+        ensure!(self.notices.len() <= MAX_DECLARED, "too many notices");
+        for (name, notice) in &self.notices {
+            check_key(name)
+                .and_then(|()| check_label(&notice.label))
+                .with_context(|| format!("notice {name:?}"))?;
+        }
         for (name, role) in &self.roles {
             let check = || {
                 check_key(name)?;

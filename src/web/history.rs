@@ -153,7 +153,7 @@ impl Said<'_> {
 }
 
 /// Nobody is "he" or "she", and no verb depends on who did it.
-fn sentence(e: &Event, me: &str, manifests: &Manifests) -> String {
+pub fn sentence(e: &Event, me: &str, manifests: &Manifests) -> String {
     fn said<'a>(who: &'a Who, me: &str) -> Said<'a> {
         Said {
             me: who.id == me,

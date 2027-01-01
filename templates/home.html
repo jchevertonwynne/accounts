@@ -71,6 +71,34 @@
 	</ul>
 </section>
 {% endif %}
+<section id="notifications">
+	<h2>Notifications</h2>
+	<form method="post" action="/notifications/devices" id="push-on" data-key="{{ notices.key }}" hidden>
+		<p>Get told on this device, for all of your apps.</p>
+		<input type="hidden" name="endpoint"><input type="hidden" name="p256dh"><input type="hidden" name="auth">
+		<button class="quiet">Turn on here</button>
+		<p class="status" role="status"></p>
+	</form>
+	<p id="push-none">This browser can't show notifications. On an iPhone, add this page to your Home Screen from the Share menu, then open it from there.</p>
+	{% if !notices.devices.is_empty() %}
+	<h3>Where you're told</h3>
+	<div id="push-devices"{% for (id, mark) in notices.marks %} data-{{ id }}="{{ mark }}"{% endfor %}>
+	{% call list::items(notices.devices, "/notifications/devices/remove", "Remove") %}{% endcall %}
+	</div>
+	<h3>What about</h3>
+	<form method="post" action="/notifications">
+		{%- for n in notices.choices %}
+		<label class="tick">
+			<input type="hidden" name="shown" value="{{ n.id }}">
+			<input type="checkbox" name="on" value="{{ n.id }}"{% if n.on %} checked{% endif %} autocomplete="off">
+			<span>{% if !n.app.is_empty() %}<strong>{{ n.app }}</strong>{% endif %}{{ n.label }}</span>
+		</label>
+		{%- endfor %}
+		<div class="row actions"><button>Save</button></div>
+	</form>
+	{% endif %}
+	<script src="/push.js"></script>
+</section>
 <section>
 	<h2>History</h2>
 	<p>{% if user.owner %}Invites, sharing, sign-ins and changes to anyone's account.{% else %}What's been shared with you and by you, and changes to your account.{% endif %}</p>

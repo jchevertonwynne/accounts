@@ -18,6 +18,7 @@ use crate::audit::{self, By, Role, What};
 use crate::google::Identity;
 use crate::passkey::Key;
 use crate::secret;
+use homelab::push::{Keys, Subscription};
 
 /// Every time is in Unix seconds. Every *_hash is the SHA-256 of a secret
 /// that is not stored; see src/secret.rs.
@@ -236,6 +237,30 @@ CREATE INDEX idx_events_other  ON events (other);
 CREATE INDEX idx_events_invite ON events (invite) WHERE invite IS NOT NULL;
 ";
 
+/// The phones and browsers people are notified on, and which kinds of thing each
+/// person wants to know; see src/notify.rs. app '' is this site.
+const DEVICES: &str = "
+CREATE TABLE devices (
+	id         TEXT    PRIMARY KEY,
+	account_id TEXT    NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+	endpoint   TEXT    NOT NULL UNIQUE,
+	p256dh     TEXT    NOT NULL,
+	auth       TEXT    NOT NULL,
+	name       TEXT    NOT NULL, -- the kind of device
+	session    TEXT    NOT NULL, -- the hash it was turned on from, which may have expired
+	created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_devices_account ON devices (account_id);
+
+CREATE TABLE wanted (
+	account_id TEXT    NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+	app        TEXT    NOT NULL,
+	kind       TEXT    NOT NULL,
+	wanted     INTEGER NOT NULL,
+	PRIMARY KEY (account_id, app, kind)
+) STRICT;
+";
+
 /// A step that has shipped is never edited; a change is a new one at the end.
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
@@ -247,6 +272,7 @@ fn migrations() -> Migrations<'static> {
         M::up(NEWS),
         M::up(PASSKEYS),
         M::up(EVENTS),
+        M::up(DEVICES),
     ])
 }
 
@@ -258,6 +284,8 @@ pub const LINK_LIFE: i64 = 7 * DAY;
 pub const RECOVERY_LIFE: i64 = DAY;
 /// Far more than anyone has devices.
 const MAX_PASSKEYS: i64 = 20;
+/// Turning on another lets go of the oldest.
+const MAX_DEVICES: i64 = 10;
 /// Only as long as a browser takes to follow a redirect.
 const CODE_LIFE: i64 = MINUTE;
 
@@ -318,6 +346,29 @@ pub struct Passkey {
 pub struct Ways {
     pub google: bool,
     pub passkeys: Vec<Passkey>,
+}
+
+/// Somewhere a person is notified, as they see it.
+#[derive(Debug, PartialEq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    /// By which a browser knows itself among them. The SHA-256 of its endpoint,
+    /// which is not for a page to show.
+    pub mark: String,
+}
+
+/// The same, to send to.
+pub struct Target {
+    pub subscription: Subscription,
+}
+
+/// One kind of notification somebody has chosen to get or not.
+pub struct Wanted {
+    pub app: String,
+    pub kind: String,
+    pub wanted: bool,
 }
 
 /// What lets somebody who is not signed in make a passkey, by its secret.
@@ -842,6 +893,11 @@ impl Db {
                 "DELETE FROM sessions WHERE token_hash = ? AND app IS NULL",
                 [secret::hash(&token)],
             )?;
+            // Whoever signs in here next is not who these were for.
+            c.execute(
+                "DELETE FROM devices WHERE session = ?",
+                [secret::hash(&token)],
+            )?;
             Ok(())
         })
         .await
@@ -849,7 +905,12 @@ impl Db {
 
     pub async fn sign_out_everywhere(&self, account: String, now: i64) -> Result<()> {
         self.run("db.SignOutEverywhere", move |c| {
-            c.execute("DELETE FROM sessions WHERE account_id = ?", [&account])?;
+            for table in ["sessions", "devices"] {
+                c.execute(
+                    &format!("DELETE FROM {table} WHERE account_id = ?"),
+                    [&account],
+                )?;
+            }
             By::here(&account, now).did(c, What::SignedOutEverywhere, None)?;
             Ok(())
         })
@@ -892,7 +953,12 @@ impl Db {
                 params![disabled.then_some(by.at), account],
             )?;
             if changed > 0 && disabled {
-                c.execute("DELETE FROM sessions WHERE account_id = ?", [&account])?;
+                for table in ["sessions", "devices"] {
+                    c.execute(
+                        &format!("DELETE FROM {table} WHERE account_id = ?"),
+                        [&account],
+                    )?;
+                }
             }
             if changed > 0 && was != disabled {
                 let what = if disabled {
@@ -1308,6 +1374,215 @@ impl Db {
             .await
     }
 
+    /// Turns on notifications for the browser `to` is, which is then no longer
+    /// anybody else's.
+    pub async fn add_device(
+        &self,
+        account: String,
+        session: String,
+        to: Subscription,
+        name: &'static str,
+        now: i64,
+    ) -> Result<()> {
+        self.run("db.AddDevice", move |c| {
+            c.execute("DELETE FROM devices WHERE endpoint = ?", [&to.endpoint])?;
+            c.execute(
+                "INSERT INTO devices
+                     (id, account_id, endpoint, p256dh, auth, name, session, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    secret::id(),
+                    account,
+                    to.endpoint,
+                    to.keys.p256dh,
+                    to.keys.auth,
+                    name,
+                    secret::hash(&session),
+                    now
+                ],
+            )?;
+            c.execute(
+                "DELETE FROM devices WHERE id IN (
+                     SELECT id FROM devices WHERE account_id = ?
+                     ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+                params![account, MAX_DEVICES],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn remove_device(&self, account: String, id: String) -> Result<()> {
+        self.run("db.RemoveDevice", move |c| {
+            c.execute(
+                "DELETE FROM devices WHERE id = ? AND account_id = ?",
+                [id, account],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Forgets a browser that says it is gone.
+    pub async fn drop_device(&self, endpoint: String) -> Result<()> {
+        self.run("db.DropDevice", move |c| {
+            c.execute("DELETE FROM devices WHERE endpoint = ?", [endpoint])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Where `account` is notified, and every choice they have made.
+    pub async fn devices(&self, account: String) -> Result<(Vec<Device>, Vec<Wanted>)> {
+        self.run("db.ListDevices", move |c| {
+            let devices = c
+                .prepare(
+                    "SELECT id, name, created_at, endpoint FROM devices
+                     WHERE account_id = ? ORDER BY created_at, rowid",
+                )?
+                .query_map([&account], |r| {
+                    Ok(Device {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        created_at: r.get(2)?,
+                        mark: secret::hash(&r.get::<_, String>(3)?),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let wanted = c
+                .prepare("SELECT app, kind, wanted FROM wanted WHERE account_id = ?")?
+                .query_map([&account], |r| {
+                    Ok(Wanted {
+                        app: r.get(0)?,
+                        kind: r.get(1)?,
+                        wanted: r.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((devices, wanted))
+        })
+        .await
+    }
+
+    pub async fn set_wanted(&self, account: String, choices: Vec<Wanted>) -> Result<()> {
+        self.run("db.SetWanted", move |c| {
+            for w in choices {
+                c.execute(
+                    "INSERT INTO wanted (account_id, app, kind, wanted) VALUES (?, ?, ?, ?)
+                     ON CONFLICT DO UPDATE SET wanted = excluded.wanted",
+                    params![account, w.app, w.kind, w.wanted],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Where to tell `account` about something of this kind, if they want to
+    /// know; `unless` is for someone who has not said.
+    pub async fn devices_for(
+        &self,
+        account: String,
+        app: String,
+        kind: String,
+        unless: bool,
+    ) -> Result<Vec<Target>> {
+        self.run("db.ListTargets", move |c| {
+            Ok(targets(c, &account, &app, &kind, unless)?)
+        })
+        .await
+    }
+
+    /// Whom to tell something of `kind` about `about`'s data in `app`: whoever
+    /// has the permission the notice needs, or `about` themself. With `about`'s
+    /// name. None if there is no such notice.
+    pub async fn audience(
+        &self,
+        app: String,
+        kind: String,
+        about: String,
+    ) -> Result<Option<(String, Vec<Target>)>> {
+        self.run("db.ListAudience", move |c| {
+            let manifest = find_manifest(c, &app)?.unwrap_or_default();
+            let Some(notice) = manifest.notices.get(&kind) else {
+                return Ok(None);
+            };
+            let name: Option<String> = c
+                .query_row(
+                    "SELECT name FROM accounts WHERE id = ? AND disabled_at IS NULL",
+                    [&about],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(name) = name else {
+                // Deleted, and the app has yet to hear.
+                return Ok(Some((String::new(), vec![])));
+            };
+            let who = match &notice.needs {
+                None => vec![about],
+                Some(permission) => c
+                    .prepare("SELECT grantee, role FROM grants WHERE app = ? AND subject = ?")?
+                    .query_map([&app, &about], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter(|(_, role)| {
+                        let role = manifest.roles.get(role);
+                        role.is_some_and(|r| r.can.contains(permission))
+                    })
+                    .map(|(who, _)| who)
+                    .collect(),
+            };
+            let mut to = Vec::new();
+            for account in who {
+                to.extend(targets(c, &account, &app, &kind, false)?);
+            }
+            Ok(Some((name, to)))
+        })
+        .await
+    }
+
+    /// Whether `to` has yet to answer `from` about `role`.
+    pub async fn is_waiting(&self, from: &str, to: &str, role: Role) -> Result<bool> {
+        let (from, to) = (from.to_string(), to.to_string());
+        self.run("db.IsWaiting", move |c| {
+            let (subject, grantee) = if role.give {
+                (&from, &to)
+            } else {
+                (&to, &from)
+            };
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM requests
+                     WHERE app = ? AND role = ? AND subject = ? AND grantee = ? AND asker = ?)",
+                [&role.app, &role.role, subject, grantee, &from],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Looked at every few seconds, so without a span each.
+    pub async fn last_event(&self) -> Result<i64> {
+        self.quietly(|c| {
+            Ok(c.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?)
+        })
+        .await
+    }
+
+    /// Oldest first.
+    pub async fn events_after(&self, id: i64) -> Result<Vec<audit::Event>> {
+        self.quietly(move |c| Ok(audit::after(c, id)?)).await
+    }
+
+    async fn quietly<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || f(&*pool.get()?)).await?
+    }
+
     pub async fn history(&self, query: audit::Query) -> Result<Vec<audit::Event>> {
         self.run("db.ListEvents", move |c| Ok(audit::list(c, &query)?))
             .await
@@ -1560,7 +1835,7 @@ impl Db {
                 .context("vacuum into")?;
             let copy = Connection::open(&path)?;
             copy.execute_batch(
-                "DELETE FROM codes; DELETE FROM sessions; DELETE FROM recoveries; VACUUM;",
+                "DELETE FROM codes; DELETE FROM sessions; DELETE FROM recoveries; DELETE FROM devices; VACUUM;",
             )
             .context("strip sessions")?;
             copy.close().map_err(|(_, e)| e)?;
@@ -1569,6 +1844,33 @@ impl Db {
         .await
         .map_err(|e| anyhow!("backup task: {e}"))?
     }
+}
+
+fn targets(
+    c: &Connection,
+    account: &str,
+    app: &str,
+    kind: &str,
+    unless: bool,
+) -> rusqlite::Result<Vec<Target>> {
+    c.prepare(
+        "SELECT d.endpoint, d.p256dh, d.auth FROM devices d
+         JOIN accounts a ON a.id = d.account_id AND a.disabled_at IS NULL
+         WHERE d.account_id = ?1 AND coalesce(
+             (SELECT wanted FROM wanted WHERE account_id = ?1 AND app = ?2 AND kind = ?3), ?4)",
+    )?
+    .query_map(params![account, app, kind, unless], |r| {
+        Ok(Target {
+            subscription: Subscription {
+                endpoint: r.get(0)?,
+                keys: Keys {
+                    p256dh: r.get(1)?,
+                    auth: r.get(2)?,
+                },
+            },
+        })
+    })?
+    .collect()
 }
 
 /// What nobody can use any more.

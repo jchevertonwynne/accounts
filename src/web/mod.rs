@@ -10,6 +10,8 @@ mod history;
 mod pages;
 mod signin;
 
+pub use history::sentence;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use axum::Router;
@@ -26,8 +28,10 @@ use url::Url;
 use crate::Server;
 use crate::apps::{Manifest, Registry};
 use crate::audit::By;
-use crate::db::{Account, Offer};
+use crate::db::{Account, Offer, Target, Wanted};
+use crate::notify;
 use crate::passkey::For;
+use homelab::push::{Keys, Subscription};
 
 pub fn router(server: &Server) -> Router {
     let site = Router::new()
@@ -47,6 +51,14 @@ pub fn router(server: &Server) -> Router {
         .route("/passkeys/recover", post(signin::recover))
         .route("/passkeys/remove", post(remove_passkey))
         .route("/recover", get(show_recover))
+        .route("/notifications", post(choose_notices))
+        .route("/notifications/devices", post(add_device))
+        .route("/notifications/devices/remove", post(remove_device))
+        .route("/push.js", get(push_script))
+        .route("/sw.js", get(service_worker))
+        .route("/manifest.json", get(web_manifest))
+        .route("/icon.svg", get(icon))
+        .route("/icon-180.png", get(icon_png))
         .route("/logout", post(logout))
         .route("/logout/everywhere", post(logout_everywhere))
         .route("/authorize", get(authorize))
@@ -159,7 +171,8 @@ fn csp(apps: &Registry) -> String {
         .collect();
     let apps: String = apps.iter().flat_map(|origin| [" ", origin]).collect();
     format!(
-        "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'{apps}; \
+        "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; \
+         manifest-src 'self'; form-action 'self'{apps}; \
          frame-ancestors 'none'; base-uri 'none'"
     )
 }
@@ -199,6 +212,35 @@ async fn history_script(headers: HeaderMap) -> Response {
     let file = include_bytes!("../../static/history.js");
     let kind = "text/javascript; charset=utf-8";
     etag::serve_bytes(&headers, kind, file, &etag::of(file))
+}
+
+async fn push_script(headers: HeaderMap) -> Response {
+    let file = include_bytes!("../../static/push.js");
+    let kind = "text/javascript; charset=utf-8";
+    etag::serve_bytes(&headers, kind, file, &etag::of(file))
+}
+
+/// At the root, since a service worker is only for what is under it.
+async fn service_worker(headers: HeaderMap) -> Response {
+    let file = include_bytes!("../../static/sw.js");
+    let kind = "text/javascript; charset=utf-8";
+    etag::serve_bytes(&headers, kind, file, &etag::of(file))
+}
+
+/// An iPhone only notifies from a page on its Home Screen, which takes this.
+async fn web_manifest(headers: HeaderMap) -> Response {
+    let file = include_bytes!("../../static/manifest.json");
+    etag::serve_bytes(&headers, "application/manifest+json", file, &etag::of(file))
+}
+
+async fn icon(headers: HeaderMap) -> Response {
+    let file = include_bytes!("../../static/icon.svg");
+    etag::serve_bytes(&headers, "image/svg+xml", file, &etag::of(file))
+}
+
+async fn icon_png(headers: HeaderMap) -> Response {
+    let file = include_bytes!("../../static/icon-180.png");
+    etag::serve_bytes(&headers, "image/png", file, &etag::of(file))
 }
 
 async fn passkey_script(headers: HeaderMap) -> Response {
@@ -310,7 +352,98 @@ async fn home(State(s): State<Server>, MaybeUser(user): MaybeUser) -> Page {
     let manifests = manifests(&s).await?;
     let overview = s.db.overview(user.clone(), (s.now)()).await?;
     let ways = s.db.ways(user.id.clone()).await?;
-    Ok(pages::Home::new(&s, user, overview, ways, &manifests).page())
+    let notices = pages::Notices::new(
+        &user,
+        &overview,
+        s.db.devices(user.id.clone()).await?,
+        &manifests,
+        s.push.public_key(),
+    );
+    Ok(pages::Home::new(&s, user, overview, ways, notices, &manifests).page())
+}
+
+const NOTIFICATIONS: &str = "/#notifications";
+
+/// `shown` is every choice that was on the page and `on` those ticked, each an
+/// app and a kind, so that one the page did not have is left as it was.
+async fn choose_notices(
+    State(s): State<Server>,
+    User(user): User,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Done {
+    let on: HashSet<&String> = form
+        .iter()
+        .filter_map(|(k, v)| (k == "on").then_some(v))
+        .collect();
+    let choices = form
+        .iter()
+        .filter(|(k, _)| k == "shown")
+        .filter_map(|(_, v)| {
+            let (app, kind) = v.split_once('/')?;
+            Some(Wanted {
+                app: app.into(),
+                kind: kind.into(),
+                wanted: on.contains(v),
+            })
+        });
+    // Only what there is to choose, so that nobody fills the table.
+    let manifests = manifests(&s).await?;
+    let known = |w: &Wanted| match w.app.as_str() {
+        notify::SITE => notify::OWN.iter().any(|(kind, _)| *kind == w.kind),
+        app => manifests
+            .get(app)
+            .is_some_and(|m| m.notices.contains_key(&w.kind)),
+    };
+    s.db.set_wanted(user.id, choices.filter(known).collect())
+        .await?;
+    Ok(Redirect::to(NOTIFICATIONS))
+}
+
+#[derive(Deserialize)]
+struct NewDevice {
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+}
+
+async fn add_device(
+    State(s): State<Server>,
+    User(user): User,
+    headers: HeaderMap,
+    Form(f): Form<NewDevice>,
+) -> Done {
+    let to = Subscription {
+        endpoint: f.endpoint,
+        keys: Keys {
+            p256dh: f.p256dh,
+            auth: f.auth,
+        },
+    };
+    if !to.is_valid() {
+        return Err(Error::Bad("This browser's notifications aren't supported."));
+    }
+    let session = cookies::session(&headers, &s).unwrap_or_default();
+    let name = signin::device(&headers);
+    s.db.add_device(user.id, session, to.clone(), name, (s.now)())
+        .await?;
+    let hello = notify::Message {
+        title: "Notifications are on".into(),
+        body: "You can choose what you're told about.".into(),
+        url: s
+            .public_url
+            .join(NOTIFICATIONS)
+            .map_err(anyhow::Error::from)?
+            .into(),
+        urgent: true,
+    };
+    notify::send(&s, vec![Target { subscription: to }], &hello);
+    Ok(Redirect::to(NOTIFICATIONS))
+}
+
+/// One that has gone already, as a phone can by itself, is no error.
+async fn remove_device(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
+    s.db.remove_device(user.id, f.id).await?;
+    Ok(Redirect::to(NOTIFICATIONS))
 }
 
 async fn remove_passkey(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
@@ -369,7 +502,7 @@ async fn show_recover(
 
 /// What every configured app has declared. One that never has still appears,
 /// under its own name.
-async fn manifests(s: &Server) -> Result<BTreeMap<String, Manifest>, Error> {
+pub async fn manifests(s: &Server) -> anyhow::Result<BTreeMap<String, Manifest>> {
     let mut all = BTreeMap::new();
     for (name, _) in s.apps.iter() {
         let manifest = s.db.manifest(name.to_string()).await?;

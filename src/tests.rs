@@ -21,7 +21,7 @@ use crate::db::{Db, LINK_LIFE, RECOVERY_LIFE, SESSION_LIFE};
 use crate::google::Google;
 use crate::passkey::Passkeys;
 use crate::passkey::fake::{Fields, Phone};
-use crate::{Login, Server, api, secret, web};
+use crate::{Login, Server, api, notify, secret, web};
 
 const SITE: &str = "https://accounts.test";
 const CALLBACK: &str = "https://weight.test/callback";
@@ -58,6 +58,7 @@ async fn world_with(login: Login) -> World {
             apps: Arc::new(Registry::parse(&apps.to_string()).unwrap()),
             login: Arc::new(login),
             passkeys: Arc::new(Passkeys::new(&SITE.parse().unwrap())),
+            push: notify::Push::new(&homelab::push::Sender::new_key(), SITE).unwrap(),
             public_url: Arc::new(SITE.parse().unwrap()),
             backup_token: "backup-token".into(),
         },
@@ -67,6 +68,10 @@ async fn world_with(login: Login) -> World {
     let manifest = json!({
         "label": "Weight tracker",
         "roles": {"coach": {"label": "Coach (read only)", "can": ["entries:read"]}, "viewer": {"label": "Viewer", "can": ["goals:read"]}},
+        "notices": {
+            "quiet": {"label": "A client has gone quiet", "needs": "entries:read"},
+            "self": {"label": "You have gone quiet"},
+        },
         "settings": {"unit": {"type": "string", "enum": ["kg", "lb"], "default": "kg"}},
     });
     let (status, _) = world
@@ -1579,4 +1584,256 @@ async fn the_history_comes_in_pages_and_runs_out() {
     w.advance(275 * day);
     owner.dev_login("owner@x.com", "").await;
     assert_eq!(owner.history("").await, ["You signed in with Google"]);
+}
+
+impl World {
+    /// Who has been sent what since the last time, each as "phone: title".
+    async fn told(&self, after: &mut i64) -> Vec<String> {
+        *after = notify::tell(&self.server, *after).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let mut sent: Vec<String> = std::mem::take(&mut *self.server.push.sent.lock().unwrap())
+            .into_iter()
+            .map(|(endpoint, payload)| {
+                let payload: Value = serde_json::from_str(&payload).unwrap();
+                let phone = endpoint.rsplit('/').next().unwrap();
+                format!("{phone}: {}", payload["title"].as_str().unwrap())
+            })
+            .collect();
+        sent.sort();
+        sent
+    }
+
+    async fn notify(&self, kind: &str, about: &str, path: &str) -> StatusCode {
+        let body = json!({"kind": kind, "about": about, "path": path,
+            "title": "{name} is quiet", "body": "For 3 days."});
+        self.api("weight-token", "POST", "/v1/notify", body).await.0
+    }
+}
+
+impl Browser<'_> {
+    async fn turn_on(&mut self, phone: &str) -> Reply {
+        let spki = Phone::new(SITE).make("")[3].1.clone();
+        let spki = URL_SAFE_NO_PAD.decode(spki).unwrap();
+        let point = URL_SAFE_NO_PAD.encode(&spki[spki.len() - 65..]);
+        let endpoint = match phone.contains("//") {
+            true => phone.to_string(),
+            false => format!("https://fcm.googleapis.com/fcm/send/{phone}"),
+        };
+        let auth = URL_SAFE_NO_PAD.encode([7; 16]);
+        let form = [
+            ("endpoint", &*endpoint),
+            ("p256dh", &point),
+            ("auth", &auth),
+        ];
+        self.post("/notifications/devices", &form).await
+    }
+
+    async fn id(&mut self) -> String {
+        let session = self.app_session().await;
+        let caller = self.world.caller(&session).await.1;
+        caller["account"]["id"].as_str().unwrap().to_string()
+    }
+}
+
+#[tokio::test]
+async fn people_are_told_what_happens_on_this_site() {
+    let w = world().await;
+    let mut seen = 0;
+    let mut owner = w.browser("owner@x.com").await;
+    assert_eq!(owner.turn_on("jo").await.status, StatusCode::SEE_OTHER);
+    assert_eq!(w.told(&mut seen).await, ["jo: Notifications are on"]);
+    let mut sam = w.browser("sam@x.com").await;
+    sam.turn_on("sam").await;
+    assert_eq!(
+        w.told(&mut seen).await,
+        [
+            "jo: sam joined with Google, invited by you",
+            "sam: Notifications are on"
+        ]
+    );
+
+    // Asked, and told. Asked and answered already, and not.
+    let (jo, me) = (owner.app_session().await, sam.app_session().await);
+    let sam_id = json!(sam.id().await);
+    w.ask(&jo, &sam_id, "coach", false).await;
+    let asked = "sam: owner asked to be your Coach (read only) in Weight tracker";
+    assert_eq!(w.told(&mut seen).await, [asked]);
+    assert!(w.told(&mut seen).await.is_empty(), "told twice");
+    w.ask(&jo, &sam_id, "viewer", false).await;
+    let request = w.sharing(&me).await[0]["id"].clone();
+    w.answer(&me, "accept", &request).await;
+    let agreed = "jo: sam agreed to you being their Viewer in Weight tracker";
+    assert_eq!(w.told(&mut seen).await, [agreed]);
+    // What ends is in the history, and not news.
+    let shared = w.sharing(&me).await[0]["id"].clone();
+    w.answer(&me, "end", &shared).await;
+    assert!(w.told(&mut seen).await.is_empty());
+
+    let id = owner.id_for("/accounts/disable").await.unwrap();
+    owner.new_link("/accounts/recover", &[("id", &id)]).await;
+    sam.make_passkey("/", "/passkeys", "", &Phone::new(SITE))
+        .await;
+    assert_eq!(
+        w.told(&mut seen).await,
+        [
+            "sam: You added a passkey",
+            "sam: owner made a new sign-in link for you"
+        ]
+    );
+
+    // Until they say otherwise.
+    let form = [
+        ("shown", "/sharing"),
+        ("shown", "/security"),
+        ("on", "/security"),
+    ];
+    sam.post("/notifications", &form).await;
+    w.ask(&jo, &sam_id, "viewer", false).await;
+    owner.new_link("/accounts/recover", &[("id", &id)]).await;
+    assert_eq!(w.told(&mut seen).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_phone_is_one_persons_until_they_leave_it() {
+    let w = world().await;
+    let mut seen = i64::MAX;
+    let mut sam = w.browser("sam@x.com").await;
+    let mut alex = w.browser("alex@x.com").await;
+    let (sams, alexs) = (sam.id().await, alex.id().await);
+    for b in [&mut sam, &mut alex] {
+        let on = [("shown", "weight/self"), ("on", "weight/self")];
+        b.post("/notifications", &on).await;
+    }
+    for bad in [
+        "http://fcm.googleapis.com/x",
+        "https://accounts.apps.svc.cluster.local/x",
+    ] {
+        assert_eq!(sam.turn_on(bad).await.status, StatusCode::BAD_REQUEST);
+    }
+    sam.turn_on("one").await;
+    sam.turn_on("two").await;
+    w.told(&mut seen).await;
+    w.notify("self", &sams, "/").await;
+    assert_eq!(
+        w.told(&mut seen).await,
+        ["one: sam is quiet", "two: sam is quiet"]
+    );
+
+    // Somebody else signs in on the second.
+    alex.turn_on("two").await;
+    w.told(&mut seen).await;
+    w.notify("self", &sams, "/").await;
+    w.notify("self", &alexs, "/").await;
+    assert_eq!(
+        w.told(&mut seen).await,
+        ["one: sam is quiet", "two: alex is quiet"]
+    );
+    // Which was not sam's to take away.
+    let page = alex.get("/").await.body;
+    let (_, rest) = page.split_once("id=\"push-devices\" data-").unwrap();
+    let device = rest.split('=').next().unwrap();
+    let id = [("id", device)];
+    sam.post("/notifications/devices/remove", &id).await;
+    w.notify("self", &alexs, "/").await;
+    assert_eq!(w.told(&mut seen).await, ["two: alex is quiet"]);
+    for _ in 0..2 {
+        let res = alex.post("/notifications/devices/remove", &id).await;
+        assert_eq!(res.location, "/#notifications");
+    }
+
+    sam.post("/logout", &[]).await;
+    w.notify("self", &sams, "/").await;
+    w.notify("self", &alexs, "/").await;
+    assert!(w.told(&mut seen).await.is_empty());
+
+    // One that says it is gone is forgotten.
+    alex.turn_on("gone").await;
+    w.told(&mut seen).await;
+    w.notify("self", &alexs, "/").await;
+    assert!(w.told(&mut seen).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_app_tells_whoever_may_see() {
+    let w = world().await;
+    let mut seen = i64::MAX;
+    let mut coach = w.browser("owner@x.com").await;
+    let mut sam = w.browser("sam@x.com").await;
+    let mut alex = w.browser("alex@x.com").await;
+    for (b, phone) in [
+        (&mut coach, "coach"),
+        (&mut sam, "sam"),
+        (&mut alex, "alex"),
+    ] {
+        b.turn_on(phone).await;
+    }
+    let sams = sam.id().await;
+    // Offered only to somebody with a client.
+    assert!(
+        !coach
+            .get("/")
+            .await
+            .body
+            .contains("A client has gone quiet")
+    );
+    let (jo, me) = (coach.app_session().await, sam.app_session().await);
+    w.ask(&jo, &json!(sams), "coach", false).await;
+    let request = w.sharing(&me).await[0]["id"].clone();
+    w.answer(&me, "accept", &request).await;
+    assert!(
+        coach
+            .get("/")
+            .await
+            .body
+            .contains("A client has gone quiet")
+    );
+    w.told(&mut seen).await;
+
+    w.notify("quiet", &sams, "/u/x").await;
+    assert!(w.told(&mut seen).await.is_empty(), "nobody has chosen it");
+    for b in [&mut coach, &mut sam, &mut alex] {
+        let on = [("shown", "weight/quiet"), ("on", "weight/quiet")];
+        b.post("/notifications", &on).await;
+    }
+    w.notify("quiet", &sams, "/u/x").await;
+    assert_eq!(w.told(&mut seen).await, ["coach: sam is quiet"]);
+
+    for (kind, path) in [
+        ("nonsense", "/"),
+        ("quiet", "https://evil.test/"),
+        ("quiet", "//evil.test"),
+    ] {
+        let status = w.notify(kind, &sams, path).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind} {path}");
+    }
+    assert_eq!(
+        w.notify("quiet", "nobody", "/").await,
+        StatusCode::NO_CONTENT
+    );
+
+    // No longer their coach.
+    let shared = w.sharing(&me).await[0]["id"].clone();
+    w.answer(&me, "end", &shared).await;
+    w.notify("quiet", &sams, "/").await;
+    assert!(w.told(&mut seen).await.is_empty());
+}
+
+#[test]
+fn the_push_key_is_made_once_and_is_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accounts.push-key");
+    let key = notify::key(&path).unwrap();
+    assert_eq!(notify::key(&path).unwrap(), key);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn backups_leave_phones_out() {
+    let w = world().await;
+    let mut sam = w.browser("sam@x.com").await;
+    sam.turn_on("secret-phone").await;
+    let raw = w.server.db.backup().await.unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("secret-phone"));
 }

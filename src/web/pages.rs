@@ -7,7 +7,8 @@ use axum::response::Html;
 
 use crate::Server;
 use crate::apps::Manifest;
-use crate::db::{Account, Grant, Offer, Overview, Waiting, Ways};
+use crate::db::{Account, Device, Grant, Offer, Overview, Waiting, Wanted, Ways};
+use crate::notify;
 use crate::passkey::{ALGORITHMS, For};
 use crate::secret;
 
@@ -304,6 +305,82 @@ pub struct Home {
     /// Whether they would still have a way in without one of `keys`.
     removable: bool,
     passkey: MakePasskey,
+    notices: Notices,
+}
+
+/// What somebody is told about, and where.
+pub struct Notices {
+    devices: Vec<Item>,
+    /// By which push.js knows this browser among them: id and mark.
+    marks: Vec<(String, String)>,
+    choices: Vec<Notice>,
+    /// What a browser subscribes against.
+    key: String,
+}
+
+pub struct Notice {
+    /// The app and kind, as the form sends them back.
+    id: String,
+    /// The app's label, or "" for this site.
+    app: String,
+    label: String,
+    on: bool,
+}
+
+impl Notices {
+    pub fn new(
+        user: &Account,
+        o: &Overview,
+        (devices, wanted): (Vec<Device>, Vec<Wanted>),
+        manifests: &Manifests,
+        key: &str,
+    ) -> Notices {
+        let notice = |app: &str, kind: &str, name: &str, label: &str, unless: bool| Notice {
+            on: wanted
+                .iter()
+                .find(|w| w.app == app && w.kind == kind)
+                .map_or(unless, |w| w.wanted),
+            id: format!("{app}/{kind}"),
+            app: name.into(),
+            label: label.into(),
+        };
+        let own = notify::OWN.iter();
+        let mut choices: Vec<Notice> = own
+            .map(|(kind, label)| notice(notify::SITE, kind, "", label, true))
+            .collect();
+        for (app, m) in manifests {
+            // Nobody is offered news of clients without having any.
+            let has = |permission: &String| {
+                o.grants.iter().any(|g| {
+                    let role = m.roles.get(&g.role);
+                    g.app == *app
+                        && g.grantee == user.id
+                        && role.is_some_and(|r| r.can.contains(permission))
+                })
+            };
+            let theirs = m
+                .notices
+                .iter()
+                .filter(|(_, n)| n.needs.as_ref().is_none_or(has));
+            choices.extend(theirs.map(|(kind, n)| notice(app, kind, &m.label, &n.label, false)));
+        }
+        Notices {
+            marks: devices
+                .iter()
+                .map(|d| (d.id.clone(), d.mark.clone()))
+                .collect(),
+            devices: devices
+                .into_iter()
+                .map(|d| Item {
+                    id: d.id,
+                    title: d.name,
+                    detail: format!("since {}", day(d.created_at)),
+                })
+                .collect(),
+            choices,
+            key: key.into(),
+        }
+    }
 }
 
 /// An account in the owner's list, with a line about it.
@@ -380,7 +457,14 @@ fn day(at: i64) -> String {
 }
 
 impl Home {
-    pub fn new(s: &Server, user: Account, o: Overview, ways: Ways, manifests: &Manifests) -> Home {
+    pub fn new(
+        s: &Server,
+        user: Account,
+        o: Overview,
+        ways: Ways,
+        notices: Notices,
+        manifests: &Manifests,
+    ) -> Home {
         let people = o
             .people
             .iter()
@@ -420,6 +504,7 @@ impl Home {
             false => &user.email,
         };
         Home {
+            notices,
             passkey: MakePasskey::new(s, For::Account(&user.id), label, Some(&ways)),
             google: ways.google,
             removable: ways.google || ways.passkeys.len() > 1,
