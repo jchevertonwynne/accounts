@@ -1,0 +1,17 @@
+{#- Both are shown by static/passkey.js, which the page must load. -#}
+{% macro make(m, label, class) -%}
+<form method="post" action="{{ m.action }}" class="passkey" data-challenge="{{ m.challenge }}" data-rp="{{ m.rp_id }}" data-handle="{{ m.handle }}" data-user="{{ m.user }}" data-exclude="{{ m.exclude }}" data-algorithms="{{ m.algorithms }}" hidden>
+	<input type="hidden" name="t" value="{{ m.ticket }}">
+	<input type="hidden" name="credential"><input type="hidden" name="client_data"><input type="hidden" name="auth_data"><input type="hidden" name="public_key"><input type="hidden" name="algorithm">
+	<button class="{{ class }}">{{ label }}</button>
+	<p class="status" role="status"></p>
+</form>
+{%- endmacro %}
+{% macro use_one(u) -%}
+<form method="post" action="/passkeys/sign-in" class="passkey" data-challenge="{{ u.challenge }}" data-rp="{{ u.rp_id }}" hidden>
+	<input type="hidden" name="next" value="{{ u.next }}">
+	<input type="hidden" name="credential"><input type="hidden" name="client_data"><input type="hidden" name="auth_data"><input type="hidden" name="signature">
+	<button class="quiet">Use a passkey</button>
+	<p class="status" role="status"></p>
+</form>
+{%- endmacro -%}

@@ -17,8 +17,10 @@ use tower::ServiceExt as _;
 use url::Url;
 
 use crate::apps::Registry;
-use crate::db::{Db, LINK_LIFE, SESSION_LIFE};
+use crate::db::{Db, LINK_LIFE, RECOVERY_LIFE, SESSION_LIFE};
 use crate::google::Google;
+use crate::passkey::Passkeys;
+use crate::passkey::fake::{Fields, Phone};
 use crate::{Login, Server, api, secret, web};
 
 const SITE: &str = "https://accounts.test";
@@ -55,6 +57,7 @@ async fn world_with(login: Login) -> World {
             now: Arc::new(move || clock.load(Ordering::Relaxed)),
             apps: Arc::new(Registry::parse(&apps.to_string()).unwrap()),
             login: Arc::new(login),
+            passkeys: Arc::new(Passkeys::new(&SITE.parse().unwrap())),
             public_url: Arc::new(SITE.parse().unwrap()),
             backup_token: "backup-token".into(),
         },
@@ -225,6 +228,37 @@ impl<'a> Browser<'a> {
         assert_eq!(res.status, StatusCode::OK, "{}", res.body);
         let (_, rest) = res.body.split_once("?t=").expect("no link");
         rest.split('<').next().unwrap().to_string()
+    }
+
+    /// The challenge a page has for the button whose form posts to `action`.
+    async fn challenge(&mut self, page: &str, action: &str) -> String {
+        let page = self.get(page).await.body;
+        let (_, form) = page.split_once(&format!("action=\"{action}\"")).unwrap();
+        let (_, rest) = form.split_once("data-challenge=\"").unwrap();
+        rest.split('"').next().unwrap().to_string()
+    }
+
+    async fn submit(&mut self, action: &str, extra: (&str, &str), fields: Fields) -> Reply {
+        let mut form: Vec<_> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        form.push(extra);
+        self.post(action, &form).await
+    }
+
+    /// Uses a link, or the account page if it is "", to make a passkey.
+    async fn make_passkey(&mut self, page: &str, action: &str, t: &str, phone: &Phone) -> Reply {
+        let page = match t {
+            "" => page.to_string(),
+            _ => format!("{page}?t={t}"),
+        };
+        let challenge = self.challenge(&page, action).await;
+        self.submit(action, ("t", t), phone.make(&challenge)).await
+    }
+
+    async fn use_passkey(&mut self, next: &str, phone: &Phone) -> Reply {
+        let challenge = self.challenge("/login", "/passkeys/sign-in").await;
+        let signed = phone.sign(&challenge);
+        self.submit("/passkeys/sign-in", ("next", next), signed)
+            .await
     }
 
     /// The id in the first form on the account page that posts to `action`.
@@ -1107,7 +1141,7 @@ async fn google_signs_the_owner_in() {
         StatusCode::NOT_FOUND
     );
 
-    let res = owner.get("/login?next=/share?t=x").await;
+    let res = owner.get("/login/google?next=/share?t=x").await;
     let url = Url::parse(&res.location).unwrap();
     assert_eq!(url.host_str(), Some("accounts.google.com"));
     let q: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
@@ -1145,4 +1179,178 @@ async fn google_signs_the_owner_in() {
         (StatusCode::SEE_OTHER, "/share?t=x")
     );
     assert!(owner.get("/").await.body.contains("All accounts"));
+}
+
+const JOIN: (&str, &str) = ("/invite", "/passkeys/join");
+const RECOVER: (&str, &str) = ("/recover", "/passkeys/recover");
+
+#[tokio::test]
+async fn an_invite_can_be_used_with_a_passkey_alone() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let form = [("name", "Sam"), ("them.weight", "viewer")];
+    let invite = owner.new_link("/invites", &form).await;
+    let phone = Phone::new(SITE);
+    let mut sam = Browser::new(&w);
+    let res = sam.make_passkey(JOIN.0, JOIN.1, &invite, &phone).await;
+    assert_eq!(
+        (res.status, &*res.location),
+        (StatusCode::SEE_OTHER, "/agree")
+    );
+    let home = sam.get("/").await.body;
+    assert!(home.contains("Hi Sam") && !home.contains("signed in as"));
+    assert!(!home.contains("<strong>Google"));
+    // It is the only way in, so it stays.
+    assert!(!home.contains("/passkeys/remove") && home.contains("your only way in"));
+    let credential = phone.make("")[0].1.clone();
+    let res = sam.post("/passkeys/remove", &[("id", &credential)]).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert!(
+        owner
+            .get("/")
+            .await
+            .body
+            .contains("signs in with a passkey")
+    );
+
+    // Once, like any invite.
+    let again = Phone::new(SITE);
+    let challenge = w
+        .server
+        .passkeys
+        .challenge(crate::passkey::For::Invite(&invite), (w.server.now)());
+    let res = Browser::new(&w)
+        .submit(JOIN.1, ("t", &invite), again.make(&challenge))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // Another browser, on the way to an app.
+    let mut other = Browser::new(&w);
+    let login = other.get(&authorize(CALLBACK)).await.location;
+    assert!(login.starts_with("/login?next="), "{login}");
+    let res = other.use_passkey(&authorize(CALLBACK), &phone).await;
+    assert_eq!(res.location, authorize(CALLBACK), "{}", res.body);
+    let session = other.app_session().await;
+    let (_, caller) = w.caller(&session).await;
+    assert_eq!(caller["account"]["name"], "Sam");
+    // Having no address is not having the address "".
+    let (_, owned) = w
+        .api(
+            "weight-token",
+            "POST",
+            "/v1/owns",
+            json!({"token": session, "emails": ["", " "]}),
+        )
+        .await;
+    assert_eq!(owned["emails"], json!([]));
+
+    // Nowhere but this site.
+    let res = other.use_passkey("https://evil.test/", &phone).await;
+    assert_eq!(res.location, "/");
+}
+
+#[tokio::test]
+async fn a_passkey_is_added_used_and_removed() {
+    let w = world().await;
+    let mut sam = w.browser("sam@x.com").await;
+    let phone = Phone::new(SITE);
+    assert_eq!(
+        Browser::new(&w).use_passkey("", &phone).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let res = sam.make_passkey("/", "/passkeys", "", &phone).await;
+    assert_eq!(res.location, "/#signing-in", "{}", res.body);
+
+    let mut other = Browser::new(&w);
+    assert_eq!(other.use_passkey("", &phone).await.location, "/");
+    assert!(other.get("/").await.body.contains("sam@x.com"));
+
+    // Not by anybody else, signed in or not.
+    let credential = phone.make("")[0].1.clone();
+    let id = [("id", &*credential)];
+    let mut alex = w.browser("alex@x.com").await;
+    for (who, status) in [
+        (&mut alex, StatusCode::NOT_FOUND),
+        (&mut Browser::new(&w), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(who.post("/passkeys/remove", &id).await.status, status);
+    }
+    // Nor does a challenge from one account's page do for another's.
+    let challenge = sam.challenge("/", "/passkeys").await;
+    let made = Phone::new(SITE).make(&challenge);
+    let res = alex.submit("/passkeys", ("t", ""), made).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    let res = sam.post("/passkeys/remove", &id).await;
+    assert_eq!(res.location, "/#signing-in");
+    let res = Browser::new(&w).use_passkey("", &phone).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn disabling_and_deleting_stop_a_passkey() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let mut sam = w.browser("sam@x.com").await;
+    let phone = Phone::new(SITE);
+    sam.make_passkey("/", "/passkeys", "", &phone).await;
+    let id = owner.id_for("/accounts/disable").await.unwrap();
+    let link = owner.new_link("/accounts/recover", &[("id", &id)]).await;
+    owner.post("/accounts/disable", &[("id", &id)]).await;
+    let res = Browser::new(&w).use_passkey("", &phone).await;
+    assert!(res.body.contains("has been disabled"));
+    // Nor does a link let them back in, or can one be made.
+    let res = sam.get(&format!("/recover?t={link}")).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    let res = owner.post("/accounts/recover", &[("id", &id)]).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    owner
+        .post("/accounts/delete", &[("id", &id), ("confirm", "DELETE")])
+        .await;
+    let res = Browser::new(&w).use_passkey("", &phone).await;
+    assert!(
+        res.body.contains("isn&#39;t for an account") || res.body.contains("isn't for an account"),
+        "{}",
+        res.body
+    );
+}
+
+#[tokio::test]
+async fn the_owner_can_let_someone_back_in() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let mut sam = w.browser("sam@x.com").await;
+    let before = w.caller(&sam.app_session().await).await.1["account"]["id"].clone();
+    let id = owner.id_for("/accounts/disable").await.unwrap();
+
+    // Nobody else can, and not for the owner.
+    let res = sam.post("/accounts/recover", &[("id", &id)]).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    let mine = w.caller(&owner.app_session().await).await.1["account"]["id"].clone();
+    let res = owner
+        .post("/accounts/recover", &[("id", mine.as_str().unwrap())])
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+
+    let old = owner.new_link("/accounts/recover", &[("id", &id)]).await;
+    let link = owner.new_link("/accounts/recover", &[("id", &id)]).await;
+    let mut lost = Browser::new(&w);
+    let res = lost.get(&format!("/recover?t={old}")).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    // The owner trying it out does not use it.
+    let res = owner.get(&format!("/recover?t={link}")).await;
+    assert!(res.body.contains("somebody else"));
+
+    let phone = Phone::new(SITE);
+    let res = lost.make_passkey(RECOVER.0, RECOVER.1, &link, &phone).await;
+    assert_eq!(res.location, "/", "{}", res.body);
+    let after = w.caller(&lost.app_session().await).await.1["account"]["id"].clone();
+    assert_eq!(after, before);
+    let res = lost.get(&format!("/recover?t={link}")).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    let link = owner.new_link("/accounts/recover", &[("id", &id)]).await;
+    w.advance(RECOVERY_LIFE);
+    let res = lost.get(&format!("/recover?t={link}")).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
 }

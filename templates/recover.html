@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% import "passkeys.html" as passkeys %}
+{% block title %}Get back in{% endblock %}
+{% block main %}
+<section>
+	<h1>Hi {{ name }}, get back in</h1>
+	<p>Create a passkey to sign in to your account again. It uses this device's fingerprint, face or screen lock, and everything you had is still there.</p>
+	{% call passkeys::make(passkey, "Create a passkey", "") %}{% endcall %}
+	<p class="no-passkeys">This browser can't make a passkey. Open the link in Chrome or Safari instead.</p>
+	<script src="/passkey.js"></script>
+</section>
+{% endblock %}

@@ -7,7 +7,9 @@ use axum::response::Html;
 
 use crate::Server;
 use crate::apps::Manifest;
-use crate::db::{Account, Grant, Offer, Overview, Waiting};
+use crate::db::{Account, Grant, Offer, Overview, Waiting, Ways};
+use crate::passkey::{ALGORITHMS, For};
+use crate::secret;
 
 macro_rules! page {
     ($($name:ident)*) => {$(
@@ -18,11 +20,78 @@ macro_rules! page {
         }
     )*};
 }
-page!(Delete Welcome Message Invited NewLink MakeLink Agree Connect Person DevLogin Home);
+page!(Delete Welcome Message Invited NewLink MakeLink Agree Connect Recover Person DevLogin Home);
 
 #[derive(Template)]
 #[template(path = "welcome.html")]
-pub struct Welcome {}
+pub struct Welcome {
+    pub passkey: UsePasskey,
+}
+
+/// The button that signs in with a passkey.
+pub struct UsePasskey {
+    challenge: String,
+    rp_id: String,
+    /// Where to, once they have.
+    next: String,
+}
+
+impl UsePasskey {
+    pub fn new(s: &Server, next: String) -> UsePasskey {
+        UsePasskey {
+            challenge: s.passkeys.challenge(For::SignIn, (s.now)()),
+            rp_id: s.passkeys.rp_id.clone(),
+            next,
+        }
+    }
+}
+
+/// The button that makes one.
+pub struct MakePasskey {
+    action: &'static str,
+    /// The secret of the link that lets someone who is not signed in.
+    ticket: String,
+    challenge: String,
+    rp_id: String,
+    /// An authenticator keeps one passkey for each of these, and shows `user`.
+    /// It is not used here: a passkey is looked up by its own id.
+    handle: String,
+    user: String,
+    /// Passkeys not to make another beside, separated by commas.
+    exclude: String,
+    algorithms: String,
+}
+
+impl MakePasskey {
+    pub fn new(s: &Server, what: For, user: &str, ways: Option<&Ways>) -> MakePasskey {
+        let (action, ticket) = match what {
+            For::Invite(token) => ("/passkeys/join", token),
+            For::Recovery(token) => ("/passkeys/recover", token),
+            For::Account(_) | For::SignIn => ("/passkeys", ""),
+        };
+        let keys = ways.into_iter().flat_map(|w| &w.passkeys);
+        MakePasskey {
+            action,
+            ticket: ticket.to_string(),
+            challenge: s.passkeys.challenge(what, (s.now)()),
+            rp_id: s.passkeys.rp_id.clone(),
+            handle: secret::token(),
+            user: user.to_string(),
+            exclude: keys
+                .map(|k| k.credential.clone())
+                .collect::<Vec<_>>()
+                .join(","),
+            algorithms: ALGORITHMS.map(|a| a.to_string()).join(","),
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "recover.html")]
+pub struct Recover {
+    pub name: String,
+    pub passkey: MakePasskey,
+}
 
 #[derive(Template)]
 #[template(path = "message.html")]
@@ -38,6 +107,7 @@ pub struct Invited {
     pub name: String,
     pub asks: Vec<Ask>,
     pub token: String,
+    pub passkey: MakePasskey,
 }
 
 #[derive(Template)]
@@ -48,8 +118,10 @@ pub struct NewLink {
     pub link: String,
     /// To send it with, where the browser can share.
     pub message: String,
+    /// How long it works for.
+    pub life: &'static str,
     /// Where to make the next one.
-    pub another: &'static str,
+    pub another: Option<&'static str>,
 }
 
 #[derive(Template)]
@@ -223,6 +295,11 @@ pub struct Home {
     invites: Vec<Item>,
     /// How many more they can send. None for the owner, who has no limit.
     left: Option<i64>,
+    google: bool,
+    keys: Vec<Item>,
+    /// Whether they would still have a way in without one of `keys`.
+    removable: bool,
+    passkey: MakePasskey,
 }
 
 /// An account in the owner's list, with a line about it.
@@ -248,7 +325,10 @@ fn groups(o: &Overview) -> Vec<Group> {
         by(o, a).map_or(a, |b| head(o, b))
     }
     let member = |a: &Account, top: &Account| {
-        let mut about = vec![a.email.clone()];
+        let mut about = vec![match a.email.is_empty() {
+            true => "signs in with a passkey".into(),
+            false => a.email.clone(),
+        }];
         about.extend(a.owner.then(|| "owner".into()));
         about.extend(a.disabled.then(|| "disabled".into()));
         let used = o.invited.get(&a.id).copied().unwrap_or(0);
@@ -289,8 +369,14 @@ fn until(expires_at: i64) -> String {
         .unwrap_or_default()
 }
 
+fn day(at: i64) -> String {
+    jiff::Timestamp::from_second(at)
+        .map(|t| t.strftime("%-d %B %Y").to_string())
+        .unwrap_or_default()
+}
+
 impl Home {
-    pub fn new(s: &Server, user: Account, o: Overview, manifests: &Manifests) -> Home {
+    pub fn new(s: &Server, user: Account, o: Overview, ways: Ways, manifests: &Manifests) -> Home {
         let people = o
             .people
             .iter()
@@ -324,7 +410,24 @@ impl Home {
             })
             .collect();
         let accounts = groups(&o);
+        // What their phone lists the passkey under.
+        let label = match user.email.is_empty() {
+            true => &user.name,
+            false => &user.email,
+        };
         Home {
+            passkey: MakePasskey::new(s, For::Account(&user.id), label, Some(&ways)),
+            google: ways.google,
+            removable: ways.google || ways.passkeys.len() > 1,
+            keys: ways
+                .passkeys
+                .into_iter()
+                .map(|k| Item {
+                    id: k.credential,
+                    title: k.name,
+                    detail: format!("added {}, last used {}", day(k.created_at), day(k.used_at)),
+                })
+                .collect(),
             apps: s
                 .apps
                 .iter()

@@ -1,15 +1,20 @@
 {% extends "base.html" %}
 {% import "asks.html" as asked %}
+{% import "passkeys.html" as passkeys %}
 {% block title %}You're invited{% endblock %}
 {% block main %}
 <section>
 	<h1>Hi {{ name }}, you're invited</h1>
-	<p>Sign in with Google to create your account. We only ask Google for your email address.</p>
+	<p>Choose how you'll sign in. With Google, we only ask for your email address. A passkey uses this device's fingerprint, face or screen lock, and needs no other account.</p>
 	{% if !asks.is_empty() %}
 	<h3>What {{ from }} would like</h3>
 	{% call asked::list(asks) %}{% endcall %}
 	<p>You can say yes or no to each once you've signed in.</p>
 	{% endif %}
-	<a class="button" href="/login?invite={{ token|urlencode }}">Sign in with Google</a>
+	<div class="ways">
+		<a class="button" href="/login/google?invite={{ token|urlencode }}">Sign in with Google</a>
+		{% call passkeys::make(passkey, "Create a passkey", "quiet") %}{% endcall %}
+	</div>
+	<script src="/passkey.js"></script>
 </section>
 {% endblock %}

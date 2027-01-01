@@ -8,6 +8,7 @@ mod api;
 mod apps;
 mod db;
 mod google;
+mod passkey;
 mod secret;
 #[cfg(test)]
 mod tests;
@@ -80,6 +81,7 @@ pub struct Server {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub apps: Arc<Registry>,
     pub login: Arc<Login>,
+    pub passkeys: Arc<passkey::Passkeys>,
     pub public_url: Arc<Url>,
     pub backup_token: Arc<str>,
 }
@@ -136,6 +138,7 @@ async fn serve(args: Args) -> Result<()> {
         now: Arc::new(now),
         apps: Arc::new(apps),
         login: Arc::new(login),
+        passkeys: Arc::new(passkey::Passkeys::new(&args.public_url)),
         public_url: Arc::new(args.public_url),
         backup_token: backup_token.into(),
     };

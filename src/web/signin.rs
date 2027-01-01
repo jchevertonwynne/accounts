@@ -1,16 +1,17 @@
-//! Signing in, with Google or, on a developer's machine, by saying who you
-//! are.
+//! Signing in, with Google, a passkey or, on a developer's machine, by saying
+//! who you are.
 
 use axum::extract::{Form, Query, State};
-use axum::http::HeaderMap;
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::http::{HeaderMap, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
-use super::{AGREE, Error, HOME, cookies, pages};
-use crate::db::SignIn;
+use super::{AGREE, Error, HOME, User, cookies, pages};
+use crate::db::{SignIn, Ticket};
 use crate::google::Identity;
+use crate::passkey::{For, Made, Signed};
 use crate::{Login, Server, secret};
 
 pub const BAD_INVITE: &str =
@@ -55,7 +56,15 @@ fn local(next: &str) -> &str {
     if ok { next } else { HOME }
 }
 
-pub async fn login(State(s): State<Server>, Query(purpose): Query<Purpose>) -> Response {
+/// The choice of how.
+pub async fn login(State(s): State<Server>, Query(purpose): Query<Purpose>) -> Html<String> {
+    pages::Welcome {
+        passkey: pages::UsePasskey::new(&s, purpose.next),
+    }
+    .page()
+}
+
+pub async fn google(State(s): State<Server>, Query(purpose): Query<Purpose>) -> Response {
     let google = match &*s.login {
         Login::Google(google) => google,
         Login::Dev => return pages::DevLogin::from(purpose).page().into_response(),
@@ -139,15 +148,140 @@ async fn finish(
         Some(_) => AGREE,
         None => local(&purpose.next),
     };
-    match s.db.sign_in(provider, who, invite, (s.now)()).await? {
+    let done = s.db.sign_in(provider, who, invite, (s.now)()).await?;
+    signed_in(s, done, next, NO_GOOGLE)
+}
+
+const NO_GOOGLE: &str = "There's no account for that Google login, and accounts are by \
+     invitation. If you have an invite, open its link and sign in from there. \
+     If you made a passkey, sign in with that.";
+const NO_PASSKEY: &str = "That passkey isn't for an account here any more. Sign in another \
+     way, or ask whoever runs this for a new sign-in link.";
+const BAD_PASSKEY: &str =
+    "That passkey didn't work, or the page was open for too long. Go back and try again.";
+
+fn signed_in(
+    s: &Server,
+    done: SignIn,
+    next: &str,
+    no_account: &'static str,
+) -> Result<Response, Error> {
+    match done {
         SignIn::Ok(token) => Ok(cookies::set_session(s, &token, Redirect::to(next))),
-        SignIn::NoAccount => Err(Error::Forbidden(
-            "There's no account for that Google login, and accounts are by \
-             invitation. If you have an invite, open its link and sign in from there.",
-        )),
+        SignIn::NoAccount => Err(Error::Forbidden(no_account)),
         SignIn::BadInvite => Err(Error::Bad(BAD_INVITE)),
         SignIn::Disabled => Err(Error::Forbidden("This account has been disabled.")),
     }
+}
+
+/// Says why in the log alone: what is wrong is never anything they can put
+/// right but by trying again.
+fn refused(err: anyhow::Error) -> Error {
+    tracing::warn!(error = format!("{err:#}"), "refusing a passkey");
+    Error::Bad(BAD_PASSKEY)
+}
+
+#[derive(Deserialize)]
+pub struct PasskeySignIn {
+    next: String,
+    #[serde(flatten)]
+    signed: Signed,
+}
+
+pub async fn passkey_sign_in(
+    State(s): State<Server>,
+    Form(f): Form<PasskeySignIn>,
+) -> Result<Response, Error> {
+    let credential = f.signed.credential.clone();
+    let Some(key) = s.db.passkey(credential.clone()).await? else {
+        return Err(Error::Forbidden(NO_PASSKEY));
+    };
+    s.passkeys
+        .signed(&key, &f.signed, (s.now)())
+        .map_err(refused)?;
+    let done = s.db.sign_in_with(credential, (s.now)()).await?;
+    signed_in(&s, done, local(&f.next), NO_PASSKEY)
+}
+
+pub async fn add_passkey(
+    State(s): State<Server>,
+    User(user): User,
+    headers: HeaderMap,
+    Form(made): Form<Made>,
+) -> Result<Redirect, Error> {
+    let now = (s.now)();
+    let key = s
+        .passkeys
+        .made(For::Account(&user.id), &made, now)
+        .map_err(refused)?;
+    match s
+        .db
+        .add_passkey(user.id, key, device(&headers), now)
+        .await?
+    {
+        true => Ok(Redirect::to("/#signing-in")),
+        false => Err(Error::Bad(
+            "You have as many passkeys as you can. Remove one you don't use.",
+        )),
+    }
+}
+
+/// A new account, from an invite.
+pub async fn join(
+    State(s): State<Server>,
+    headers: HeaderMap,
+    Form(made): Form<Made>,
+) -> Result<Response, Error> {
+    let now = (s.now)();
+    let key = s
+        .passkeys
+        .made(For::Invite(&made.ticket), &made, now)
+        .map_err(refused)?;
+    let ticket = Ticket::Invite(made.ticket);
+    let done = s.db.redeem(ticket, key, device(&headers), now).await?;
+    signed_in(&s, done, AGREE, NO_PASSKEY)
+}
+
+pub const BAD_RECOVERY: &str =
+    "This link has been used, replaced or has expired. Ask for a new one.";
+
+/// Back in to an account, from a link the owner made.
+pub async fn recover(
+    State(s): State<Server>,
+    headers: HeaderMap,
+    Form(made): Form<Made>,
+) -> Result<Response, Error> {
+    let now = (s.now)();
+    let key = s
+        .passkeys
+        .made(For::Recovery(&made.ticket), &made, now)
+        .map_err(refused)?;
+    let ticket = Ticket::Recovery(made.ticket);
+    match s.db.redeem(ticket, key, device(&headers), now).await? {
+        SignIn::BadInvite => Err(Error::Bad(BAD_RECOVERY)),
+        done => signed_in(&s, done, HOME, NO_PASSKEY),
+    }
+}
+
+/// What to call a passkey made in this browser, for telling it from the rest.
+fn device(headers: &HeaderMap) -> &'static str {
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    // In this order: an Android phone says Linux as well.
+    [
+        ("iPhone", "iPhone"),
+        ("iPad", "iPad"),
+        ("Android", "Android"),
+        ("CrOS", "Chromebook"),
+        ("Macintosh", "Mac"),
+        ("Windows", "Windows"),
+        ("Linux", "Linux"),
+    ]
+    .into_iter()
+    .find_map(|(says, name)| agent.contains(says).then_some(name))
+    .unwrap_or("Passkey")
 }
 
 impl From<Purpose> for pages::DevLogin {

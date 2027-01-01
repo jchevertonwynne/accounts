@@ -3,7 +3,7 @@
 {% block main %}
 <section>
 	<h1>{% if own %}Delete your account{% else %}Delete {{ account.name }}'s account{% endif %}</h1>
-	<p>This deletes the account{% if !own %} for {{ account.email }}{% endif %} and everything saved under it. It can't be undone.</p>
+	<p>This deletes the account{% if !own && !account.email.is_empty() %} for {{ account.email }}{% endif %} and everything saved under it. It can't be undone.</p>
 	<ul class="plain">
 		{%- for app in apps %}
 		<li>{{ app }}: everything saved, within a few minutes.</li>

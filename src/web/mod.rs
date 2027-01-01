@@ -9,7 +9,7 @@ mod cookies;
 mod pages;
 mod signin;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Form, FromRequestParts, Query, Request, State};
@@ -22,18 +22,27 @@ use homelab::etag;
 use serde::Deserialize;
 use url::Url;
 
-use crate::apps::Manifest;
+use crate::Server;
+use crate::apps::{Manifest, Registry};
 use crate::db::{Account, Offer};
-use crate::{Login, Server};
+use crate::passkey::For;
 
 pub fn router(server: &Server) -> Router {
     let site = Router::new()
         .route("/", get(home))
         .route("/style.css", get(stylesheet))
         .route("/copy.js", get(copy_script))
+        .route("/passkey.js", get(passkey_script))
         .route("/login", get(signin::login))
+        .route("/login/google", get(signin::google))
         .route("/auth/google/callback", get(signin::google_callback))
         .route("/dev/login", post(signin::dev_login))
+        .route("/passkeys", post(signin::add_passkey))
+        .route("/passkeys/sign-in", post(signin::passkey_sign_in))
+        .route("/passkeys/join", post(signin::join))
+        .route("/passkeys/recover", post(signin::recover))
+        .route("/passkeys/remove", post(remove_passkey))
+        .route("/recover", get(show_recover))
         .route("/logout", post(logout))
         .route("/logout/everywhere", post(logout_everywhere))
         .route("/authorize", get(authorize))
@@ -46,6 +55,7 @@ pub fn router(server: &Server) -> Router {
         .route("/accounts/disable", post(disable))
         .route("/accounts/enable", post(enable))
         .route("/accounts/invites", post(set_invite_limit))
+        .route("/accounts/recover", post(create_recovery))
         .route("/connect", get(show_connect).post(accept_connect))
         .route("/links/new", get(new_link))
         .route("/links", post(create_link))
@@ -120,21 +130,9 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
         Error::Forbidden("That request came from another site.").into_response()
     };
     let headers = res.headers_mut();
-    // Chrome applies form-action to where a form's redirects end up. Signing in
-    // with Google starts from a link, but the development sign-in is a form,
-    // and goes on to an app on another port.
-    let csp = match &*s.login {
-        Login::Google(_) => {
-            "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; \
-             frame-ancestors 'none'; base-uri 'none'"
-        }
-        Login::Dev => {
-            "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self' http://localhost:*; \
-             frame-ancestors 'none'; base-uri 'none'"
-        }
-    };
+    let csp = HeaderValue::from_str(&csp(&s.apps)).expect("origins are ASCII");
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     for (name, value) in [
-        (header::CONTENT_SECURITY_POLICY, csp),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         // Not no-referrer: that also blanks the Origin of our own forms.
         (header::REFERRER_POLICY, "same-origin"),
@@ -145,6 +143,21 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
         .entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
     res
+}
+
+/// Chrome applies form-action to where a form's redirects end up, and signing
+/// in with a passkey is a form that goes on to whichever app sent them here.
+fn csp(apps: &Registry) -> String {
+    let apps: BTreeSet<String> = apps
+        .iter()
+        .flat_map(|(_, app)| &app.redirect_uris)
+        .filter_map(|uri| Some(Url::parse(uri).ok()?.origin().ascii_serialization()))
+        .collect();
+    let apps: String = apps.iter().flat_map(|origin| [" ", origin]).collect();
+    format!(
+        "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'{apps}; \
+         frame-ancestors 'none'; base-uri 'none'"
+    )
 }
 
 fn same_origin(req: &Request, public_url: &Url) -> bool {
@@ -165,7 +178,7 @@ async fn healthz() -> impl IntoResponse {
     )
 }
 
-/// The two files the pages use. A browser, and Cloudflare, ask before using a
+/// The files the pages use. A browser, and Cloudflare, ask before using a
 /// copy they kept, so a new page never comes with an old stylesheet.
 async fn stylesheet(headers: HeaderMap) -> Response {
     let file = include_bytes!("../../static/style.css");
@@ -174,6 +187,12 @@ async fn stylesheet(headers: HeaderMap) -> Response {
 
 async fn copy_script(headers: HeaderMap) -> Response {
     let file = include_bytes!("../../static/copy.js");
+    let kind = "text/javascript; charset=utf-8";
+    etag::serve_bytes(&headers, kind, file, &etag::of(file))
+}
+
+async fn passkey_script(headers: HeaderMap) -> Response {
+    let file = include_bytes!("../../static/passkey.js");
     let kind = "text/javascript; charset=utf-8";
     etag::serve_bytes(&headers, kind, file, &etag::of(file))
 }
@@ -272,11 +291,69 @@ fn found(changed: bool) -> Done {
 
 async fn home(State(s): State<Server>, MaybeUser(user): MaybeUser) -> Page {
     let Some(user) = user else {
-        return Ok(pages::Welcome {}.page());
+        return Ok(pages::Welcome {
+            passkey: pages::UsePasskey::new(&s, String::new()),
+        }
+        .page());
     };
     let manifests = manifests(&s).await?;
     let overview = s.db.overview(user.clone(), (s.now)()).await?;
-    Ok(pages::Home::new(&s, user, overview, &manifests).page())
+    let ways = s.db.ways(user.id.clone()).await?;
+    Ok(pages::Home::new(&s, user, overview, ways, &manifests).page())
+}
+
+async fn remove_passkey(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
+    match s.db.remove_passkey(user.id, f.id).await? {
+        true => Ok(Redirect::to("/#signing-in")),
+        false => Err(Error::NotFound),
+    }
+}
+
+/// The owner lets somebody who has lost their way in make a new one. Only the
+/// owner: whoever has the link has the account.
+async fn create_recovery(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Page {
+    let now = (s.now)();
+    let account = s.db.account(f.id.clone()).await?.ok_or(Error::NotFound)?;
+    let token = s.db.create_recovery(f.id, now).await?;
+    let token = token.ok_or(Error::NotFound)?;
+    let name = account.name;
+    Ok(pages::NewLink {
+        title: "Sign-in link ready",
+        message: format!(
+            "Here's your link to get back in, {name}. It's only for you, and works for a day."
+        ),
+        life: "a day",
+        another: None,
+        text: format!(
+            "Send this to {name} and nobody else: whoever opens it can sign in as them. \
+             Any other way they have of signing in still works."
+        ),
+        link: s.link("/recover", &token),
+    }
+    .page())
+}
+
+/// Like an invite, looking does not use it.
+async fn show_recover(
+    State(s): State<Server>,
+    MaybeUser(user): MaybeUser,
+    Query(link): Query<Link>,
+) -> Page {
+    let Some(account) = s.db.recovery(link.t.clone(), (s.now)()).await? else {
+        return Err(Error::Bad(signin::BAD_RECOVERY));
+    };
+    if user.is_some_and(|u| u.id != account.id) {
+        return Err(Error::Bad(
+            "This link is for somebody else's account, and is still unused. \
+             Send it to whoever it's for.",
+        ));
+    }
+    let ways = s.db.ways(account.id).await?;
+    Ok(pages::Recover {
+        passkey: pages::MakePasskey::new(&s, For::Recovery(&link.t), &account.name, Some(&ways)),
+        name: account.name,
+    }
+    .page())
 }
 
 /// What every configured app has declared. One that never has still appears,
@@ -399,6 +476,7 @@ async fn show_invite(
         return Err(Error::Bad(signin::BAD_INVITE));
     };
     Ok(pages::Invited {
+        passkey: pages::MakePasskey::new(&s, For::Invite(&link.t), &invite.name, None),
         name: invite.name,
         asks: pages::asks(&invite.by.name, &invite.offers, &manifests(&s).await?),
         from: invite.by.name,
@@ -473,8 +551,11 @@ async fn create_invite(
     Ok(pages::NewLink {
         title: "Invite ready",
         message: format!("Here's your invite, {name}. It's only for you, and works for a week."),
-        another: "/invites/new",
-        text: format!("Send this link to {name}. They'll sign in with Google to get an account."),
+        life: "7 days",
+        another: Some("/invites/new"),
+        text: format!(
+            "Send this link to {name}. They'll use Google or a passkey to get an account."
+        ),
         link: s.link("/invite", &token),
     }
     .page())
@@ -605,7 +686,8 @@ async fn create_link(State(s): State<Server>, User(user): User, Form(form): Form
     Ok(pages::NewLink {
         title: "Link ready",
         message: "Connect with me here. The link works once, for a week.".into(),
-        another: "/links/new",
+        life: "7 days",
+        another: Some("/links/new"),
         text: "Send this to someone who has an account here. It connects the two of you. \
                Nothing is shared until they agree to it."
             .into(),

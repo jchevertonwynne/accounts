@@ -64,6 +64,10 @@ legend { padding: 0; font-weight: 600; }
 .pick.limit strong { display: block; }
 .plain { list-style: disc; padding-left: 1.25rem; }
 .plain li { display: list-item; border: 0; padding: .125rem 0; }
+.ways { display: grid; gap: .75rem; }
+.ways .button, .ways button { width: 100%; text-align: center; }
+.status { margin: .5rem 0 0; }
+.status:empty { display: none; }
 .actions { margin-top: .75rem; }
 .after { margin: 1rem 0 0; }
 [hidden] { display: none !important; }

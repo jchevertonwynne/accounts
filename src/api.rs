@@ -188,6 +188,8 @@ async fn owns(
 ) -> Result<Json<Value>, Error> {
     let me = who(&s, &app, q.token).await?.account.id;
     let mine = s.db.account(me).await?.map(|a| a.email);
+    // Someone who has only ever used a passkey has none, which is nobody's.
+    let mine = mine.filter(|email| !email.is_empty());
     let normal = homelab::access::normalize_email;
     let same = |e: &String| mine.as_deref().is_some_and(|m| normal(m) == normal(e));
     let owned: Vec<_> = q.emails.into_iter().filter(same).collect();

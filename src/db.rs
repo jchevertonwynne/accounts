@@ -15,6 +15,7 @@ use tracing::Instrument as _;
 
 use crate::apps::Manifest;
 use crate::google::Identity;
+use crate::passkey::Key;
 use crate::secret;
 
 /// Every time is in Unix seconds. Every *_hash is the SHA-256 of a secret
@@ -194,6 +195,28 @@ ALTER TABLE accounts ADD COLUMN last_offers TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE grants ADD COLUMN news_for TEXT;
 ";
 
+/// Passkeys, and links that let someone who has lost theirs make another. An
+/// account that has only ever used passkeys has '' for an email. One link for
+/// each account at a time, deleted when used.
+const PASSKEYS: &str = "
+CREATE TABLE passkeys (
+	credential TEXT    PRIMARY KEY, -- what the authenticator calls it
+	account_id TEXT    NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+	public_key BLOB    NOT NULL,
+	algorithm  INTEGER NOT NULL,
+	name       TEXT    NOT NULL, -- the kind of device it was made on
+	created_at INTEGER NOT NULL,
+	used_at    INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_passkeys_account ON passkeys (account_id);
+
+CREATE TABLE recoveries (
+	account_id TEXT    PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
+	token_hash TEXT    NOT NULL UNIQUE,
+	expires_at INTEGER NOT NULL
+) STRICT;
+";
+
 /// A step that has shipped is never edited; a change is a new one at the end.
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
@@ -203,6 +226,7 @@ fn migrations() -> Migrations<'static> {
         M::up(OFFERS),
         M::up(INVITERS),
         M::up(NEWS),
+        M::up(PASSKEYS),
     ])
 }
 
@@ -210,6 +234,10 @@ const MINUTE: i64 = 60;
 const DAY: i64 = 24 * 60 * MINUTE;
 pub const SESSION_LIFE: i64 = 30 * DAY;
 pub const LINK_LIFE: i64 = 7 * DAY;
+/// Shorter than an invite: it opens an account that has something in it.
+pub const RECOVERY_LIFE: i64 = DAY;
+/// Far more than anyone has devices.
+const MAX_PASSKEYS: i64 = 20;
 /// Only as long as a browser takes to follow a redirect.
 const CODE_LIFE: i64 = MINUTE;
 
@@ -254,6 +282,28 @@ pub enum SignIn {
     /// An invite that was used, withdrawn, expired or never existed.
     BadInvite,
     Disabled,
+}
+
+/// A passkey, to whoever it belongs to.
+#[derive(Debug, PartialEq)]
+pub struct Passkey {
+    pub credential: String,
+    pub name: String,
+    pub created_at: i64,
+    pub used_at: i64,
+}
+
+/// How an account can be signed in to.
+#[derive(Debug, PartialEq)]
+pub struct Ways {
+    pub google: bool,
+    pub passkeys: Vec<Passkey>,
+}
+
+/// What lets somebody who is not signed in make a passkey, by its secret.
+pub enum Ticket {
+    Invite(String),
+    Recovery(String),
 }
 
 /// A role a link will ask for once it is used, seen from whoever made it.
@@ -554,12 +604,144 @@ impl Db {
                     id
                 }
             };
-            let token = secret::token();
+            Ok(SignIn::Ok(new_session(c, &id, now)?))
+        })
+        .await
+    }
+
+    /// The passkey an authenticator calls `credential`, to check a signature
+    /// with before [`Db::sign_in_with`].
+    pub async fn passkey(&self, credential: String) -> Result<Option<Key>> {
+        self.run("db.GetPasskey", move |c| {
+            Ok(c.query_row(
+                "SELECT credential, public_key, algorithm FROM passkeys WHERE credential = ?",
+                [credential],
+                |r| {
+                    Ok(Key {
+                        credential: r.get(0)?,
+                        public_key: r.get(1)?,
+                        algorithm: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    /// Signs in whoever has the passkey `credential`, which they have proved.
+    pub async fn sign_in_with(&self, credential: String, now: i64) -> Result<SignIn> {
+        self.run("db.SignInWithPasskey", move |c| {
+            purge(c, now)?;
+            let known: Option<(String, bool)> = c
+                .query_row(
+                    "SELECT a.id, a.disabled_at IS NOT NULL
+                     FROM passkeys p JOIN accounts a ON a.id = p.account_id
+                     WHERE p.credential = ?",
+                    [&credential],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let id = match known {
+                None => return Ok(SignIn::NoAccount),
+                Some((_, true)) => return Ok(SignIn::Disabled),
+                Some((id, false)) => id,
+            };
             c.execute(
-                "INSERT INTO sessions (token_hash, account_id, expires_at) VALUES (?, ?, ?)",
-                params![secret::hash(&token), id, now + SESSION_LIFE],
+                "UPDATE passkeys SET used_at = ? WHERE credential = ?",
+                params![now, credential],
             )?;
-            Ok(SignIn::Ok(token))
+            Ok(SignIn::Ok(new_session(c, &id, now)?))
+        })
+        .await
+    }
+
+    /// Gives an account another passkey. False if it has too many.
+    pub async fn add_passkey(
+        &self,
+        account: String,
+        key: Key,
+        name: &'static str,
+        now: i64,
+    ) -> Result<bool> {
+        self.run("db.AddPasskey", move |c| {
+            add_passkey(c, &account, &key, name, now)
+        })
+        .await
+    }
+
+    /// Uses `ticket` up on a new passkey, and signs in with it: to a new
+    /// account, or back in to the one it is for.
+    pub async fn redeem(
+        &self,
+        ticket: Ticket,
+        key: Key,
+        name: &'static str,
+        now: i64,
+    ) -> Result<SignIn> {
+        self.run("db.RedeemForPasskey", move |c| {
+            purge(c, now)?;
+            let id = match ticket {
+                Ticket::Invite(token) => accept_invite(c, &token, "", now)?,
+                Ticket::Recovery(token) => {
+                    let to = find_recovery(c, &token, now)?;
+                    c.execute(
+                        "DELETE FROM recoveries WHERE token_hash = ?",
+                        [secret::hash(&token)],
+                    )?;
+                    to.map(|a| a.id)
+                }
+            };
+            let Some(id) = id else {
+                return Ok(SignIn::BadInvite);
+            };
+            anyhow::ensure!(add_passkey(c, &id, &key, name, now)?, "too many passkeys");
+            Ok(SignIn::Ok(new_session(c, &id, now)?))
+        })
+        .await
+    }
+
+    pub async fn ways(&self, account: String) -> Result<Ways> {
+        self.run("db.GetWays", move |c| ways(c, &account)).await
+    }
+
+    /// Takes a passkey away from its account. False if it is not there, or is
+    /// the only way in.
+    pub async fn remove_passkey(&self, account: String, credential: String) -> Result<bool> {
+        self.run("db.RemovePasskey", move |c| {
+            let ways = ways(c, &account)?;
+            if !ways.google && ways.passkeys.len() < 2 {
+                return Ok(false);
+            }
+            Ok(c.execute(
+                "DELETE FROM passkeys WHERE credential = ? AND account_id = ?",
+                [credential, account],
+            )? > 0)
+        })
+        .await
+    }
+
+    /// Returns the secret for a link back in to an account, for somebody who
+    /// has lost every way they had. It replaces any before it. None for the
+    /// owner, a disabled account, and one that is not there.
+    pub async fn create_recovery(&self, account: String, now: i64) -> Result<Option<String>> {
+        self.run("db.CreateRecovery", move |c| {
+            let token = secret::token();
+            let made = c.execute(
+                "INSERT OR REPLACE INTO recoveries (account_id, token_hash, expires_at)
+                 SELECT id, ?, ? FROM accounts
+                 WHERE id = ? AND owner = 0 AND disabled_at IS NULL",
+                params![secret::hash(&token), now + RECOVERY_LIFE, account],
+            )?;
+            Ok((made > 0).then_some(token))
+        })
+        .await
+    }
+
+    /// Whose account a link leads back in to.
+    pub async fn recovery(&self, token: String, now: i64) -> Result<Option<Account>> {
+        self.run("db.GetRecovery", move |c| {
+            Ok(find_recovery(c, &token, now)?)
         })
         .await
     }
@@ -1227,7 +1409,8 @@ impl Db {
     }
 
     /// A consistent, self-contained copy of the database, without sessions: a
-    /// restored backup should not bring back one that was signed out.
+    /// restored backup should not bring back one that was signed out. Nor the
+    /// links back in to an account, which may have been used since.
     pub async fn backup(&self) -> Result<Vec<u8>> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || {
@@ -1237,8 +1420,10 @@ impl Db {
                 .execute("VACUUM INTO ?", [path.to_str().context("temp path")?])
                 .context("vacuum into")?;
             let copy = Connection::open(&path)?;
-            copy.execute_batch("DELETE FROM codes; DELETE FROM sessions; VACUUM;")
-                .context("strip sessions")?;
+            copy.execute_batch(
+                "DELETE FROM codes; DELETE FROM sessions; DELETE FROM recoveries; VACUUM;",
+            )
+            .context("strip sessions")?;
             copy.close().map_err(|(_, e)| e)?;
             Ok(std::fs::read(&path)?)
         })
@@ -1249,10 +1434,73 @@ impl Db {
 
 /// What nobody can use any more.
 fn purge(c: &Connection, now: i64) -> rusqlite::Result<()> {
-    for table in ["codes", "sessions", "invites", "links"] {
+    for table in ["codes", "sessions", "invites", "links", "recoveries"] {
         c.execute(&format!("DELETE FROM {table} WHERE expires_at <= ?"), [now])?;
     }
     Ok(())
+}
+
+/// The secret of a new session with this service.
+fn new_session(c: &Connection, account: &str, now: i64) -> rusqlite::Result<String> {
+    let token = secret::token();
+    c.execute(
+        "INSERT INTO sessions (token_hash, account_id, expires_at) VALUES (?, ?, ?)",
+        params![secret::hash(&token), account, now + SESSION_LIFE],
+    )?;
+    Ok(token)
+}
+
+fn ways(c: &Connection, account: &str) -> Result<Ways> {
+    Ok(Ways {
+        google: c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM identities WHERE account_id = ?)",
+            [account],
+            |r| r.get(0),
+        )?,
+        passkeys: c
+            .prepare(
+                "SELECT credential, name, created_at, used_at FROM passkeys
+                 WHERE account_id = ? ORDER BY created_at, credential",
+            )?
+            .query_map([account], |r| {
+                Ok(Passkey {
+                    credential: r.get(0)?,
+                    name: r.get(1)?,
+                    created_at: r.get(2)?,
+                    used_at: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?,
+    })
+}
+
+fn add_passkey(c: &Connection, account: &str, key: &Key, name: &str, now: i64) -> Result<bool> {
+    let added = c.execute(
+        "INSERT INTO passkeys
+             (credential, account_id, public_key, algorithm, name, created_at, used_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?6
+         WHERE (SELECT count(*) FROM passkeys WHERE account_id = ?2) < ?7",
+        params![
+            key.credential,
+            account,
+            key.public_key,
+            key.algorithm,
+            name,
+            now,
+            MAX_PASSKEYS
+        ],
+    )?;
+    Ok(added > 0)
+}
+
+fn find_recovery(c: &Connection, token: &str, now: i64) -> rusqlite::Result<Option<Account>> {
+    c.query_row(
+        "SELECT a.* FROM recoveries r JOIN accounts a ON a.id = r.account_id
+         WHERE r.token_hash = ? AND r.expires_at > ? AND a.disabled_at IS NULL",
+        params![secret::hash(token), now],
+        account,
+    )
+    .optional()
 }
 
 /// A name to start with, which the person can change.

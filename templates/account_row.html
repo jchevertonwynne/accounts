@@ -16,6 +16,12 @@
 					<input type="hidden" name="id" value="{{ m.account.id }}">
 					<button class="quiet">{% if m.account.disabled %}Enable{% else %}Disable{% endif %}</button>
 				</form>
+				{%- if !m.account.disabled %}
+				<form method="post" action="/accounts/recover">
+					<input type="hidden" name="id" value="{{ m.account.id }}">
+					<button class="quiet">New sign-in link</button>
+				</form>
+				{%- endif %}
 				<a class="button quiet delete" href="/accounts/delete?id={{ m.account.id }}">Delete</a>
 			</div>
 		</div>

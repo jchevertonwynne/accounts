@@ -8,9 +8,13 @@ An app that is open to the internet uses it to answer two questions: who is
 this, and whose data may they use? The data itself (weigh-ins, warm-up plans)
 stays in each app, filed under the account's id.
 
-- **Sign-in is with Google**, asking only for an email address. There are no
-  passwords here. How someone signs in is a row in its own table, so another
-  way can be added without changing what an account is.
+- **Sign-in is with Google or a passkey.** Google is asked only for an email
+  address. A passkey is a fingerprint, face or screen lock, and needs no other
+  account; someone who has only those has no address here. There are no
+  passwords. An account can have several of these, and always keeps one.
+- **Losing every way in is the owner's to fix**, with a link, from that person in
+  the list of accounts, that makes one new passkey within a day. Whoever opens
+  it has the account, so it goes to them alone.
 - **Accounts are by invitation.** The owner, or someone the owner lets invite
   people, makes a link, which works once, within 7 days. Only the owner can let
   someone invite, sets how many people they may, sees every account, under whoever invited it, and can disable or delete one. Anyone else who signs in is told they need one, and nothing
@@ -142,6 +146,9 @@ make check   # rustfmt, clippy, tests: what CI runs
 `warmups-dev-token`, `weight-tracker` on port 8090 with
 `weight-tracker-dev-token`, and `list` on port 8094 with `list-dev-token`.
 
+Passkeys work there too, in a browser that has them for `localhost`. They belong
+to the public URL's hostname: on any other, everyone's stop working.
+
 In production it takes `--google-client-id` and `--google-client-secret-file`
 instead. The Google client's redirect address is `/auth/google/callback` on the
 public URL.
@@ -153,7 +160,8 @@ file.
 
 `GET /backup.db` on the internal port returns a consistent copy of the
 database without its sessions, so a restored backup signs everyone out rather
-than reviving a session somebody ended. Every secret in it is a hash. It does
+than reviving a session somebody ended. Every secret in it is a hash, and a
+passkey's private half never leaves its owner's devices. It does
 hold names and email addresses, so whatever keeps it should be private.
 
 Account ids are random, so an old backup can be restored without a new account

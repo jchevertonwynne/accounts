@@ -1,10 +1,11 @@
 {% extends "base.html" %}
 {% import "items.html" as list %}
 {% import "account_row.html" as row %}
+{% import "passkeys.html" as passkeys %}
 {% block main %}
 <section>
 	<h1>Hi {{ user.name }}</h1>
-	<p>You're signed in as {{ user.email }}. Only your name is shown to people you connect with.</p>
+	<p>{% if !user.email.is_empty() %}You're signed in as {{ user.email }}. {% endif %}Only your name is shown to people you connect with.</p>
 	<form method="post" action="/name" class="stack">
 		<label for="name">Your name</label>
 		<div class="row"><input id="name" name="name" value="{{ user.name }}" maxlength="40" required><button>Save</button></div>
@@ -70,6 +71,30 @@
 	</ul>
 </section>
 {% endif %}
+<section id="signing-in">
+	<h2>How you sign in</h2>
+	<ul>
+		{%- if google %}
+		<li><div><strong>Google</strong><span>{{ user.email }}</span></div></li>
+		{%- endif %}
+		{%- for k in keys %}
+		<li>
+			<div><strong>{{ k.title }}</strong><span>{{ k.detail }}</span></div>
+			{%- if removable %}
+			<form method="post" action="/passkeys/remove">
+				<input type="hidden" name="id" value="{{ k.id }}">
+				<button class="quiet" aria-label="Remove: {{ k.title }}">Remove</button>
+			</form>
+			{%- endif %}
+		</li>
+		{%- endfor %}
+	</ul>
+	{% if !removable && !google %}<p>This is your only way in. Add one on another device too, or you'll need a new link if you lose it.</p>{% endif %}
+	{% if !keys.is_empty() && removable %}<p>Lost a device? Remove its passkey, then sign out everywhere.</p>{% endif %}
+	{% call passkeys::make(passkey, "Add a passkey", "quiet") %}{% endcall %}
+	<p class="after">A passkey signs you in with your fingerprint, face or screen lock.</p>
+	<script src="/passkey.js"></script>
+</section>
 <section>
 	<h2>Sign out</h2>
 	<div class="row">
