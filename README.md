@@ -107,6 +107,15 @@ history back with it.
    answer for about a minute, which is then how long a removed coach still gets
    in.
 
+An app can have someone who is signed in here signed in there without their
+pressing anything. While there is a session, this site keeps a cookie called
+`accounts-signed-in` for the whole domain above it, which says only that. An
+app that sees it, on a page it would otherwise welcome a stranger to, adds
+`quiet=true` to `/authorize`: if there is no session after all, the browser
+comes straight back with `error` and `state` in place of `code`, rather than
+being asked to sign in. Someone who signed out of that app should be left
+alone. homelab-rs's `Accounts::sign_in_quietly` does all of this.
+
 A code lasts a minute and works once. A session lasts 30 days, and an app's
 ends when the sign-in it came from does.
 

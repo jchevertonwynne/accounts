@@ -1,4 +1,5 @@
-//! The two cookies: the session, and the sign-in in progress.
+//! The cookies: the session, the sign-in in progress, and the hint to the apps
+//! that there is a session.
 
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
@@ -53,11 +54,43 @@ pub fn session(headers: &HeaderMap, s: &Server) -> Option<String> {
 }
 
 pub fn set_session(s: &Server, token: &str, res: impl IntoResponse) -> Response {
-    set(s, "session", token, SESSION_LIFE, res)
+    hint(s, true, set(s, "session", token, SESSION_LIFE, res))
 }
 
 pub fn clear_session(s: &Server, res: impl IntoResponse) -> Response {
-    set(s, "session", "", 0, res)
+    hint(s, false, set(s, "session", "", 0, res))
+}
+
+/// Tells every app on the domain that somebody is signed in here, or is not,
+/// by which one that they have not opened before knows to sign them in rather
+/// than welcome them as a stranger. It says nothing of who, and nothing takes
+/// it for proof: an app that goes by a wrong one is told so by `authorize`.
+/// homelab-rs reads it, by the same name.
+pub fn hint(s: &Server, signed_in: bool, res: impl IntoResponse) -> Response {
+    let mut res = res.into_response();
+    // accounts.example.com's apps are under example.com. On localhost there is
+    // no such thing, and the apps there ask.
+    let parent = s
+        .public_url
+        .domain()
+        .and_then(|host| host.split_once('.'))
+        .map(|(_, parent)| parent)
+        .filter(|parent| parent.contains('.'));
+    if let Some(parent) = parent {
+        let (value, max_age) = match signed_in {
+            true => ("1", SESSION_LIFE),
+            false => ("", 0),
+        };
+        let cookie = format!(
+            "accounts-signed-in={value}; Domain={parent}; Path=/; Max-Age={max_age}; \
+             HttpOnly; SameSite=Lax; Secure"
+        );
+        res.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).expect("a domain is a valid header"),
+        );
+    }
+    res
 }
 
 pub fn sign_in(headers: &HeaderMap, s: &Server) -> Option<String> {

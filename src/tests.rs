@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::apps::Registry;
 use crate::db::{Db, LINK_LIFE, RECOVERY_LIFE, SESSION_LIFE};
-use crate::google::Google;
+use crate::google::{Google, Identity};
 use crate::passkey::Passkeys;
 use crate::passkey::fake::{Fields, Phone};
 use crate::{Login, Server, api, notify, secret, web};
@@ -1836,4 +1836,60 @@ async fn backups_leave_phones_out() {
     sam.turn_on("secret-phone").await;
     let raw = w.server.db.backup().await.unwrap();
     assert!(!String::from_utf8_lossy(&raw).contains("secret-phone"));
+}
+
+/// What the domain is told about whether somebody is signed in, if anything.
+fn hint(res: &axum::response::Response) -> Option<&str> {
+    res.headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|c| c.to_str().ok())
+        .find(|c| c.starts_with("accounts-signed-in="))
+}
+
+#[tokio::test]
+async fn an_app_can_ask_quietly() {
+    let mut w = world().await;
+    w.server.public_url = Arc::new("https://accounts.example.com".parse().unwrap());
+    let quiet = format!("{}&quiet=true", authorize(CALLBACK));
+    let get = async |uri: &str, cookie: &str| {
+        let req = Request::builder()
+            .uri(uri)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        web::router(&w.server).oneshot(req).await.unwrap()
+    };
+
+    // Nobody is signed in: back to the app, and the hint that said otherwise
+    // is gone.
+    let res = get(&quiet, "").await;
+    let back = res.headers()[header::LOCATION].to_str().unwrap();
+    assert!(back.starts_with(CALLBACK) && back.contains("error=signed_out"));
+    assert!(back.contains("state=app"), "{back}");
+    let gone = hint(&res).unwrap();
+    assert!(gone.starts_with("accounts-signed-in=; Domain=example.com;"));
+    assert!(gone.contains("Max-Age=0"));
+    // An address nobody registered is still not one to send anyone to.
+    let elsewhere = format!("{}&quiet=true", authorize("https://evil.test/"));
+    assert_eq!(get(&elsewhere, "").await.status(), StatusCode::BAD_REQUEST);
+
+    // Somebody is, and the hint holds no part of who.
+    let who = Identity {
+        subject: "owner@x.com".into(),
+        email: "owner@x.com".into(),
+    };
+    let now = (w.server.now)();
+    let signed_in = w.server.db.sign_in("dev", who, None, "", now).await;
+    let crate::db::SignIn::Ok(token) = signed_in.unwrap() else {
+        panic!("the owner could not sign in");
+    };
+    let res = get(&quiet, &format!("__Host-session={token}")).await;
+    let back = res.headers()[header::LOCATION].to_str().unwrap();
+    assert!(back.contains("code=") && !back.contains("error"), "{back}");
+    assert!(
+        hint(&res)
+            .unwrap()
+            .starts_with("accounts-signed-in=1; Domain=example.com;")
+    );
 }

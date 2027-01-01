@@ -539,6 +539,9 @@ struct Authorize {
     state: String,
     #[serde(default)]
     code_challenge: String,
+    /// Not to ask anyone to sign in, but to send them back with an `error`.
+    #[serde(default)]
+    quiet: bool,
 }
 
 /// Where an app sends someone to sign in. They come back to `redirect_uri`
@@ -552,7 +555,7 @@ async fn authorize(
     MaybeUser(user): MaybeUser,
     Query(q): Query<Authorize>,
     parts: Parts,
-) -> Result<Redirect, Error> {
+) -> Result<Response, Error> {
     // Before anything else, and answered here rather than by a redirect: a
     // return address nobody registered is one not to send anyone to.
     let known = s
@@ -564,8 +567,16 @@ async fn authorize(
         return Err(Error::Bad("The app sent a sign-in request we can't use."));
     }
     let session = cookies::session(&parts.headers, &s).filter(|_| user.is_some());
+    let mut url = Url::parse(&q.redirect_uri).map_err(anyhow::Error::from)?;
     let Some(session) = session else {
-        return Ok(signin::login_then(&parts.uri.to_string()));
+        if q.quiet {
+            url.query_pairs_mut()
+                .append_pair("error", "signed_out")
+                .append_pair("state", &q.state);
+            // The app went by a hint that was wrong.
+            return Ok(cookies::hint(&s, false, Redirect::to(url.as_str())));
+        }
+        return Ok(signin::login_then(&parts.uri.to_string()).into_response());
     };
     let code =
         s.db.create_code(
@@ -576,11 +587,11 @@ async fn authorize(
             (s.now)(),
         )
         .await?;
-    let mut url = Url::parse(&q.redirect_uri).map_err(anyhow::Error::from)?;
     url.query_pairs_mut()
         .append_pair("code", &code)
         .append_pair("state", &q.state);
-    Ok(Redirect::to(url.as_str()))
+    // Also for a session from before there was a hint.
+    Ok(cookies::hint(&s, true, Redirect::to(url.as_str())))
 }
 
 #[derive(Deserialize)]
