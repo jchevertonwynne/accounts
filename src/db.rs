@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use tracing::Instrument as _;
 
 use crate::apps::Manifest;
+use crate::audit::{self, By, Role, What};
 use crate::google::Identity;
 use crate::passkey::Key;
 use crate::secret;
@@ -217,6 +218,24 @@ CREATE TABLE recoveries (
 ) STRICT;
 ";
 
+/// The history; see src/audit.rs. No foreign keys: an entry outlives whoever it
+/// is about, whose id by then means nothing to anyone.
+const EVENTS: &str = "
+CREATE TABLE events (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	at         INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL,
+	actor      TEXT    NOT NULL,
+	other      TEXT, -- whom it was done to or with
+	app        TEXT, -- where it was done; NULL for this site
+	invite     TEXT, -- the id of the invite it is about
+	what       TEXT    NOT NULL -- JSON
+) STRICT;
+CREATE INDEX idx_events_actor  ON events (actor);
+CREATE INDEX idx_events_other  ON events (other);
+CREATE INDEX idx_events_invite ON events (invite) WHERE invite IS NOT NULL;
+";
+
 /// A step that has shipped is never edited; a change is a new one at the end.
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
@@ -227,6 +246,7 @@ fn migrations() -> Migrations<'static> {
         M::up(INVITERS),
         M::up(NEWS),
         M::up(PASSKEYS),
+        M::up(EVENTS),
     ])
 }
 
@@ -355,6 +375,16 @@ pub struct Grant {
     pub role: String,
     pub subject: String,
     pub grantee: String,
+}
+
+impl Grant {
+    /// The one of the two who is not `account`.
+    fn besides(&self, account: &str) -> &str {
+        match self.subject == account {
+            true => &self.grantee,
+            false => &self.subject,
+        }
+    }
 }
 
 fn grant(r: &Row) -> rusqlite::Result<Grant> {
@@ -565,6 +595,7 @@ impl Db {
         provider: &'static str,
         who: Identity,
         invite: Option<String>,
+        device: &'static str,
         now: i64,
     ) -> Result<SignIn> {
         self.run("db.SignIn", move |c| {
@@ -579,23 +610,32 @@ impl Db {
                 )
                 .optional()?;
             let id = match known {
-                Some((_, true)) => return Ok(SignIn::Disabled),
+                Some((id, true)) => {
+                    By::here(&id, now).was_blocked(c, device)?;
+                    return Ok(SignIn::Disabled);
+                }
                 // An invite they opened anyway is left for whoever it was for.
                 Some((id, false)) => {
                     c.execute(
                         "UPDATE accounts SET email = ? WHERE id = ?",
                         [&who.email, &id],
                     )?;
+                    signed_in(c, &id, false, device, now)?;
                     id
                 }
                 None => {
                     let id = match (claim_owner(c, &who.email)?, invite) {
-                        (Some(id), _) => id,
+                        (Some(id), _) => {
+                            signed_in(c, &id, false, device, now)?;
+                            id
+                        }
                         (None, None) => return Ok(SignIn::NoAccount),
-                        (None, Some(token)) => match accept_invite(c, &token, &who.email, now)? {
-                            Some(id) => id,
-                            None => return Ok(SignIn::BadInvite),
-                        },
+                        (None, Some(token)) => {
+                            match accept_invite(c, &token, &who.email, device, now)? {
+                                Some(id) => id,
+                                None => return Ok(SignIn::BadInvite),
+                            }
+                        }
                     };
                     c.execute(
                         "INSERT INTO identities (provider, subject, account_id) VALUES (?, ?, ?)",
@@ -630,7 +670,12 @@ impl Db {
     }
 
     /// Signs in whoever has the passkey `credential`, which they have proved.
-    pub async fn sign_in_with(&self, credential: String, now: i64) -> Result<SignIn> {
+    pub async fn sign_in_with(
+        &self,
+        credential: String,
+        device: &'static str,
+        now: i64,
+    ) -> Result<SignIn> {
         self.run("db.SignInWithPasskey", move |c| {
             purge(c, now)?;
             let known: Option<(String, bool)> = c
@@ -644,13 +689,17 @@ impl Db {
                 .optional()?;
             let id = match known {
                 None => return Ok(SignIn::NoAccount),
-                Some((_, true)) => return Ok(SignIn::Disabled),
+                Some((id, true)) => {
+                    By::here(&id, now).was_blocked(c, device)?;
+                    return Ok(SignIn::Disabled);
+                }
                 Some((id, false)) => id,
             };
             c.execute(
                 "UPDATE passkeys SET used_at = ? WHERE credential = ?",
                 params![now, credential],
             )?;
+            signed_in(c, &id, true, device, now)?;
             Ok(SignIn::Ok(new_session(c, &id, now)?))
         })
         .await
@@ -665,7 +714,12 @@ impl Db {
         now: i64,
     ) -> Result<bool> {
         self.run("db.AddPasskey", move |c| {
-            add_passkey(c, &account, &key, name, now)
+            let added = add_passkey(c, &account, &key, name, now)?;
+            if added {
+                let device = name.into();
+                By::here(&account, now).did(c, What::PasskeyAdded { device }, None)?;
+            }
+            Ok(added)
         })
         .await
     }
@@ -682,13 +736,17 @@ impl Db {
         self.run("db.RedeemForPasskey", move |c| {
             purge(c, now)?;
             let id = match ticket {
-                Ticket::Invite(token) => accept_invite(c, &token, "", now)?,
+                Ticket::Invite(token) => accept_invite(c, &token, "", name, now)?,
                 Ticket::Recovery(token) => {
                     let to = find_recovery(c, &token, now)?;
                     c.execute(
                         "DELETE FROM recoveries WHERE token_hash = ?",
                         [secret::hash(&token)],
                     )?;
+                    if let Some(a) = &to {
+                        let device = name.into();
+                        By::here(&a.id, now).did(c, What::RecoveryUsed { device }, None)?;
+                    }
                     to.map(|a| a.id)
                 }
             };
@@ -707,16 +765,29 @@ impl Db {
 
     /// Takes a passkey away from its account. False if it is not there, or is
     /// the only way in.
-    pub async fn remove_passkey(&self, account: String, credential: String) -> Result<bool> {
+    pub async fn remove_passkey(
+        &self,
+        account: String,
+        credential: String,
+        now: i64,
+    ) -> Result<bool> {
         self.run("db.RemovePasskey", move |c| {
             let ways = ways(c, &account)?;
             if !ways.google && ways.passkeys.len() < 2 {
                 return Ok(false);
             }
-            Ok(c.execute(
-                "DELETE FROM passkeys WHERE credential = ? AND account_id = ?",
-                [credential, account],
-            )? > 0)
+            let device: Option<String> = c
+                .query_row(
+                    "DELETE FROM passkeys WHERE credential = ? AND account_id = ? RETURNING name",
+                    [&credential, &account],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(device) = device else {
+                return Ok(false);
+            };
+            By::here(&account, now).did(c, What::PasskeyRemoved { device }, None)?;
+            Ok(true)
         })
         .await
     }
@@ -724,15 +795,18 @@ impl Db {
     /// Returns the secret for a link back in to an account, for somebody who
     /// has lost every way they had. It replaces any before it. None for the
     /// owner, a disabled account, and one that is not there.
-    pub async fn create_recovery(&self, account: String, now: i64) -> Result<Option<String>> {
+    pub async fn create_recovery(&self, account: String, by: By) -> Result<Option<String>> {
         self.run("db.CreateRecovery", move |c| {
             let token = secret::token();
             let made = c.execute(
                 "INSERT OR REPLACE INTO recoveries (account_id, token_hash, expires_at)
                  SELECT id, ?, ? FROM accounts
                  WHERE id = ? AND owner = 0 AND disabled_at IS NULL",
-                params![secret::hash(&token), now + RECOVERY_LIFE, account],
+                params![secret::hash(&token), by.at + RECOVERY_LIFE, account],
             )?;
+            if made > 0 {
+                by.did(c, What::RecoveryMade, Some(&account))?;
+            }
             Ok((made > 0).then_some(token))
         })
         .await
@@ -773,17 +847,29 @@ impl Db {
         .await
     }
 
-    pub async fn sign_out_everywhere(&self, account: String) -> Result<()> {
+    pub async fn sign_out_everywhere(&self, account: String, now: i64) -> Result<()> {
         self.run("db.SignOutEverywhere", move |c| {
-            c.execute("DELETE FROM sessions WHERE account_id = ?", [account])?;
+            c.execute("DELETE FROM sessions WHERE account_id = ?", [&account])?;
+            By::here(&account, now).did(c, What::SignedOutEverywhere, None)?;
             Ok(())
         })
         .await
     }
 
-    pub async fn rename(&self, account: String, name: String) -> Result<()> {
+    pub async fn rename(&self, account: String, name: String, now: i64) -> Result<()> {
         self.run("db.RenameAccount", move |c| {
-            c.execute("UPDATE accounts SET name = ? WHERE id = ?", [name, account])?;
+            let from: String =
+                c.query_row("SELECT name FROM accounts WHERE id = ?", [&account], |r| {
+                    r.get(0)
+                })?;
+            if from != name {
+                c.execute(
+                    "UPDATE accounts SET name = ? WHERE id = ?",
+                    [&name, &account],
+                )?;
+                let name = Some(from);
+                By::here(&account, now).did(c, What::Renamed { name }, None)?;
+            }
             Ok(())
         })
         .await
@@ -791,14 +877,30 @@ impl Db {
 
     /// Shuts an account out, everywhere at once, or lets it back in. Its data
     /// and grants stay. The owner's cannot be disabled: nobody could undo it.
-    pub async fn set_disabled(&self, account: String, disabled: bool, now: i64) -> Result<bool> {
+    pub async fn set_disabled(&self, account: String, disabled: bool, by: By) -> Result<bool> {
         self.run("db.SetDisabled", move |c| {
+            let was: bool = c
+                .query_row(
+                    "SELECT disabled_at IS NOT NULL FROM accounts WHERE id = ?",
+                    [&account],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(disabled);
             let changed = c.execute(
                 "UPDATE accounts SET disabled_at = ? WHERE id = ? AND owner = 0",
-                params![disabled.then_some(now), account],
+                params![disabled.then_some(by.at), account],
             )?;
             if changed > 0 && disabled {
-                c.execute("DELETE FROM sessions WHERE account_id = ?", [account])?;
+                c.execute("DELETE FROM sessions WHERE account_id = ?", [&account])?;
+            }
+            if changed > 0 && was != disabled {
+                let what = if disabled {
+                    What::Disabled
+                } else {
+                    What::Enabled
+                };
+                by.did(c, what, Some(&account))?;
             }
             Ok(changed > 0)
         })
@@ -819,15 +921,24 @@ impl Db {
     /// sessions, settings and links, and what it shared or was shared. The
     /// apps find out from [`Db::deleted`]. False for the owner's, without
     /// which nobody could be invited, and for one that is not there.
-    pub async fn delete_account(&self, id: String, now: i64) -> Result<bool> {
+    pub async fn delete_account(&self, id: String, by: By) -> Result<bool> {
         self.run("db.DeleteAccount", move |c| {
+            let people: Vec<String> = c
+                .prepare(SELECT_PEOPLE)?
+                .query_map([&id], |r| r.get("id"))?
+                .collect::<rusqlite::Result<_>>()?;
             // The rest goes with it, by ON DELETE CASCADE.
             let gone = c.execute("DELETE FROM accounts WHERE id = ? AND owner = 0", [&id])? > 0;
             if gone {
                 c.execute(
                     "INSERT INTO deleted (id, deleted_at) VALUES (?, ?)",
-                    params![id, now],
+                    params![id, by.at],
                 )?;
+                by.did(c, What::Deleted, Some(&id))?;
+                for person in people.iter().filter(|p| **p != by.account) {
+                    By::here(&id, by.at).did(c, What::Left, Some(person))?;
+                }
+                audit::forget(c, &id)?;
             }
             Ok(gone)
         })
@@ -864,13 +975,13 @@ impl Db {
             if !room {
                 return Ok(None);
             }
-            let token = secret::token();
+            let (id, token) = (secret::id(), secret::token());
             c.execute(
                 "INSERT INTO invites
                      (id, token_hash, name, offers, expires_at, invited_by, invite_limit)
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
                 params![
-                    secret::id(),
+                    id,
                     secret::hash(&token),
                     name,
                     serde_json::to_string(&offers)?,
@@ -879,6 +990,12 @@ impl Db {
                     invite_limit
                 ],
             )?;
+            let what = What::Invited {
+                name: Some(name),
+                offers,
+                limit: invite_limit,
+            };
+            By::here(&by.id, now).did_invite(c, what, None, &id)?;
             Ok(Some(token))
         })
         .await
@@ -902,12 +1019,17 @@ impl Db {
     }
 
     /// Withdraws `by`'s own, or for the owner anybody's.
-    pub async fn withdraw_invite(&self, id: String, by: Account) -> Result<bool> {
+    pub async fn withdraw_invite(&self, id: String, by: Account, now: i64) -> Result<bool> {
         self.run("db.WithdrawInvite", move |c| {
-            Ok(c.execute(
-                "DELETE FROM invites WHERE id = ? AND (? OR invited_by = ?)",
-                params![id, by.owner, by.id],
-            )? > 0)
+            let gone = c
+                .prepare(
+                    "DELETE FROM invites WHERE id = ? AND (? OR invited_by = ?)
+                     RETURNING id, name, invited_by",
+                )?
+                .query_map(params![id, by.owner, by.id], withdrawn)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            log_withdrawn(c, &gone, &By::here(&by.id, now))?;
+            Ok(!gone.is_empty())
         })
         .await
     }
@@ -915,21 +1037,26 @@ impl Db {
     /// Sets how many people an account may invite. Whoever it already invited
     /// stays, but if there is no longer room for all of its unused invites, the
     /// newest are withdrawn.
-    pub async fn set_invite_limit(&self, account: String, limit: i64, now: i64) -> Result<bool> {
+    pub async fn set_invite_limit(&self, account: String, limit: i64, by: By) -> Result<bool> {
         self.run("db.SetInviteLimit", move |c| {
             let changed = c.execute(
                 "UPDATE accounts SET invite_limit = ? WHERE id = ? AND owner = 0",
                 params![limit, account],
             )?;
             if changed > 0 {
-                c.execute(
-                    "DELETE FROM invites WHERE id IN (
+                by.did(c, What::InviteLimit { limit }, Some(&account))?;
+                let gone = c
+                    .prepare(
+                        "DELETE FROM invites WHERE id IN (
                          SELECT id FROM invites WHERE invited_by = ?1 AND expires_at > ?3
                          ORDER BY expires_at, id
                          LIMIT -1 OFFSET max(0, ?2 - (
-                             SELECT count(*) FROM accounts WHERE invited_by = ?1)))",
-                    params![account, limit, now],
-                )?;
+                             SELECT count(*) FROM accounts WHERE invited_by = ?1)))
+                         RETURNING id, name, invited_by",
+                    )?
+                    .query_map(params![account, limit, by.at], withdrawn)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                log_withdrawn(c, &gone, &by)?;
             }
             Ok(changed > 0)
         })
@@ -958,6 +1085,7 @@ impl Db {
                     now + LINK_LIFE
                 ],
             )?;
+            By::here(&account, now).did(c, What::LinkMade { offers }, None)?;
             Ok(token)
         })
         .await
@@ -982,39 +1110,50 @@ impl Db {
                 [secret::hash(&token)],
             )?;
             connect(c, &from.id, &account, now)?;
-            request_all(c, offers, &from.id, &account, now)?;
+            By::here(&account, now).did(c, What::Connected, Some(&from.id))?;
+            request_all(c, offers, &account, &By::here(&from.id, now))?;
             Ok(true)
         })
         .await
     }
 
-    pub async fn withdraw_link(&self, id: String, account: String) -> Result<bool> {
+    pub async fn withdraw_link(&self, id: String, account: String, now: i64) -> Result<bool> {
         self.run("db.WithdrawLink", move |c| {
-            Ok(c.execute(
+            let gone = c.execute(
                 "DELETE FROM links WHERE id = ? AND account_id = ?",
-                [id, account],
-            )? > 0)
+                [&id, &account],
+            )? > 0;
+            if gone {
+                By::here(&account, now).did(c, What::LinkWithdrawn, None)?;
+            }
+            Ok(gone)
         })
         .await
     }
 
     /// Ends a connection from either side, and with it every role either gave
     /// the other or was asked for.
-    pub async fn disconnect(&self, account: String, other: String) -> Result<bool> {
+    pub async fn disconnect(&self, account: String, other: String, now: i64) -> Result<bool> {
         self.run("db.Disconnect", move |c| {
-            for table in ["grants", "requests"] {
-                c.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE (subject = ?1 AND grantee = ?2)
-                             OR (subject = ?2 AND grantee = ?1)"
-                    ),
-                    [&account, &other],
-                )?;
+            let by = By::here(&account, now);
+            let between = "(subject = ?1 AND grantee = ?2) OR (subject = ?2 AND grantee = ?1)";
+            let pair = [&account, &other];
+            c.execute(&format!("DELETE FROM requests WHERE {between}"), pair)?;
+            let ended = c
+                .prepare(&format!("DELETE FROM grants WHERE {between} RETURNING *"))?
+                .query_map(pair, grant)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for g in &ended {
+                by.did(c, What::Ended(Role::new(g, &account)), Some(&other))?;
             }
-            Ok(c.execute(
+            let gone = c.execute(
                 "DELETE FROM connections WHERE a = min(?1, ?2) AND b = max(?1, ?2)",
-                [account, other],
-            )? > 0)
+                pair,
+            )? > 0;
+            if gone {
+                by.did(c, What::Disconnected, Some(&other))?;
+            }
+            Ok(gone)
         })
         .await
     }
@@ -1022,7 +1161,7 @@ impl Db {
     /// Asks the other side of `g`, whose id is ignored, to agree to it.
     /// Replaces what either had asked before about the same app and data, if it
     /// was for another role.
-    pub async fn ask(&self, g: Grant, asker: String, now: i64) -> Result<Asked> {
+    pub async fn ask(&self, g: Grant, by: By) -> Result<Asked> {
         self.run("db.Ask", move |c| {
             let connected: bool = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM connections WHERE a = min(?1, ?2) AND b = max(?1, ?2))",
@@ -1032,7 +1171,7 @@ impl Db {
             if !connected {
                 return Ok(Asked::Strangers);
             }
-            Ok(match request(c, &g, &asker, now)? {
+            Ok(match request(c, &g, &by)? {
                 true => Asked::Sent,
                 false => Asked::Already,
             })
@@ -1068,20 +1207,13 @@ impl Db {
 
     /// Answers several requests at once, each an id and whether it is a yes.
     /// One that has gone since is passed over.
-    pub async fn answer(
-        &self,
-        answers: Vec<(String, bool)>,
-        account: String,
-        now: i64,
-    ) -> Result<()> {
+    pub async fn answer(&self, answers: Vec<(String, bool)>, by: By) -> Result<()> {
         self.run("db.AnswerRequests", move |c| {
             for (id, yes) in answers {
-                let Some((g, asker)) = take_request(c, &id, &account, None)? else {
+                let Some((g, asker)) = take_request(c, &id, &by.account, None)? else {
                     continue;
                 };
-                if yes {
-                    give(c, g, asker, now)?;
-                }
+                settle(c, g, asker, yes, &by)?;
             }
             Ok(())
         })
@@ -1089,12 +1221,12 @@ impl Db {
     }
 
     /// Agrees to a request in `app`. Only whoever was asked can.
-    pub async fn accept(&self, app: String, id: String, account: String, now: i64) -> Result<bool> {
+    pub async fn accept(&self, app: String, id: String, by: By) -> Result<bool> {
         self.run("db.AcceptRequest", move |c| {
-            let Some((g, asker)) = take_request(c, &id, &account, Some(&app))? else {
+            let Some((g, asker)) = take_request(c, &id, &by.account, Some(&app))? else {
                 return Ok(false);
             };
-            give(c, g, asker, now)?;
+            settle(c, g, asker, true, &by)?;
             Ok(true)
         })
         .await
@@ -1102,19 +1234,26 @@ impl Db {
 
     /// Ends one line of [`Db::sharing`], from either side: a role, a no to
     /// being asked for one, or a change of mind.
-    pub async fn end_sharing(&self, app: String, id: String, account: String) -> Result<bool> {
+    pub async fn end_sharing(&self, app: String, id: String, by: By) -> Result<bool> {
         self.run("db.EndSharing", move |c| {
-            let mut ended = 0;
-            for table in ["grants", "requests"] {
-                ended += c.execute(
-                    &format!(
-                        "DELETE FROM {table}
-                         WHERE id = ?1 AND app = ?3 AND (subject = ?2 OR grantee = ?2)"
-                    ),
-                    [&id, &account, &app],
-                )?;
+            let asked = c
+                .query_row(
+                    "DELETE FROM requests
+                     WHERE id = ?1 AND app = ?3 AND (subject = ?2 OR grantee = ?2) RETURNING *",
+                    [&id, &by.account, &app],
+                    |r| Ok((grant(r)?, r.get::<_, String>("asker")?)),
+                )
+                .optional()?;
+            if let Some((g, asker)) = asked {
+                if asker != by.account {
+                    settle(c, g, asker, false, &by)?;
+                } else {
+                    let what = What::Withdrew(Role::new(&g, &by.account));
+                    by.did(c, what, Some(g.besides(&by.account)))?;
+                }
+                return Ok(true);
             }
-            Ok(ended > 0)
+            end_grant(c, &id, Some(&app), &by)
         })
         .await
     }
@@ -1164,14 +1303,14 @@ impl Db {
     }
 
     /// Ends a grant, from either side.
-    pub async fn revoke_grant(&self, id: String, account: String) -> Result<bool> {
-        self.run("db.RevokeGrant", move |c| {
-            Ok(c.execute(
-                "DELETE FROM grants WHERE id = ?1 AND (subject = ?2 OR grantee = ?2)",
-                [id, account],
-            )? > 0)
-        })
-        .await
+    pub async fn revoke_grant(&self, id: String, by: By) -> Result<bool> {
+        self.run("db.RevokeGrant", move |c| end_grant(c, &id, None, &by))
+            .await
+    }
+
+    pub async fn history(&self, query: audit::Query) -> Result<Vec<audit::Event>> {
+        self.run("db.ListEvents", move |c| Ok(audit::list(c, &query)?))
+            .await
     }
 
     pub async fn overview(&self, account_: Account, now: i64) -> Result<Overview> {
@@ -1434,7 +1573,14 @@ impl Db {
 
 /// What nobody can use any more.
 fn purge(c: &Connection, now: i64) -> rusqlite::Result<()> {
-    for table in ["codes", "sessions", "invites", "links", "recoveries"] {
+    for table in [
+        "codes",
+        "sessions",
+        "invites",
+        "links",
+        "recoveries",
+        "events",
+    ] {
         c.execute(&format!("DELETE FROM {table} WHERE expires_at <= ?"), [now])?;
     }
     Ok(())
@@ -1567,8 +1713,9 @@ fn accept_invite(
     c: &Connection,
     token: &str,
     email: &str,
+    device: &str,
     now: i64,
-) -> rusqlite::Result<Option<String>> {
+) -> Result<Option<String>> {
     let Some(invite) = find_invite(c, token, now)? else {
         return Ok(None);
     };
@@ -1587,7 +1734,12 @@ fn accept_invite(
         ],
     )?;
     connect(c, &invite.by.id, &id, now)?;
-    request_all(c, invite.offers, &invite.by.id, &id, now)?;
+    let what = What::Joined {
+        passkey: email.is_empty(),
+        device: device.into(),
+    };
+    By::here(&id, now).did_invite(c, what, Some(&invite.by.id), &invite.id)?;
+    request_all(c, invite.offers, &id, &By::here(&invite.by.id, now))?;
     Ok(Some(id))
 }
 
@@ -1607,6 +1759,60 @@ fn take_request(
         |r| Ok((grant(r)?, r.get("asker")?)),
     )
     .optional()
+}
+
+/// Answers a request that has been taken.
+fn settle(c: &Connection, g: Grant, asker: String, yes: bool, by: &By) -> Result<()> {
+    let role = Role::new(&g, &by.account);
+    let what = if yes {
+        What::Agreed(role)
+    } else {
+        What::Refused(role)
+    };
+    by.did(c, what, Some(&asker))?;
+    if yes {
+        give(c, g, asker, by.at)?;
+    }
+    Ok(())
+}
+
+fn end_grant(c: &Connection, id: &str, app: Option<&str>, by: &By) -> Result<bool> {
+    let ended = c
+        .query_row(
+            "DELETE FROM grants
+             WHERE id = ?1 AND (?3 IS NULL OR app = ?3) AND (subject = ?2 OR grantee = ?2)
+             RETURNING *",
+            params![id, by.account, app],
+            grant,
+        )
+        .optional()?;
+    let Some(g) = ended else {
+        return Ok(false);
+    };
+    let what = What::Ended(Role::new(&g, &by.account));
+    by.did(c, what, Some(g.besides(&by.account)))?;
+    Ok(true)
+}
+
+/// The id and name of an invite being withdrawn, and whose it was.
+fn withdrawn(r: &Row) -> rusqlite::Result<(String, String, String)> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+}
+
+fn log_withdrawn(c: &Connection, gone: &[(String, String, String)], by: &By) -> Result<()> {
+    for (id, name, whose) in gone {
+        let what = What::InviteWithdrawn {
+            name: Some(name.clone()),
+        };
+        let whose = Some(whose.as_str()).filter(|w| *w != by.account);
+        by.did_invite(c, what, whose, id)?;
+    }
+    Ok(())
+}
+
+fn signed_in(c: &Connection, account: &str, passkey: bool, device: &str, now: i64) -> Result<()> {
+    let device = device.into();
+    By::here(account, now).did(c, What::SignedIn { passkey, device }, None)
 }
 
 /// One role per person per app: the newest is what they last meant.
@@ -1630,7 +1836,7 @@ fn give(c: &Connection, g: Grant, asker: String, now: i64) -> rusqlite::Result<(
 }
 
 /// Asks for `g`, unless they have just that or it is waiting for an answer.
-fn request(c: &Connection, g: &Grant, asker: &str, now: i64) -> rusqlite::Result<bool> {
+fn request(c: &Connection, g: &Grant, by: &By) -> Result<bool> {
     let already: bool = c.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM grants
@@ -1659,23 +1865,23 @@ fn request(c: &Connection, g: &Grant, asker: &str, now: i64) -> rusqlite::Result
             g.subject,
             g.grantee,
             g.role,
-            asker,
-            now
+            by.account,
+            by.at
         ],
     )?;
+    let what = What::Asked(Role::new(g, &by.account));
+    by.did(c, what, Some(g.besides(&by.account)))?;
     Ok(true)
 }
 
-/// Asks `to` for everything a link of `from`'s was to ask for.
-fn request_all(
-    c: &Connection,
-    offers: Vec<Offer>,
-    from: &str,
-    to: &str,
-    now: i64,
-) -> rusqlite::Result<()> {
+/// Asks `to` for everything a link made by `from` was to ask for.
+fn request_all(c: &Connection, offers: Vec<Offer>, to: &str, from: &By) -> Result<()> {
     for Offer { app, role, give } in offers {
-        let (subject, grantee) = if give { (from, to) } else { (to, from) };
+        let (subject, grantee) = if give {
+            (&*from.account, to)
+        } else {
+            (to, &*from.account)
+        };
         let g = Grant {
             id: String::new(),
             app,
@@ -1683,7 +1889,7 @@ fn request_all(
             subject: subject.into(),
             grantee: grantee.into(),
         };
-        request(c, &g, from, now)?;
+        request(c, &g, from)?;
     }
     Ok(())
 }
@@ -1811,7 +2017,7 @@ mod tests {
     }
 
     async fn sign_in(db: &Db, subject: &str, email: &str) -> SignIn {
-        db.sign_in("google", who(subject, email), None, 0)
+        db.sign_in("google", who(subject, email), None, "Mac", 0)
             .await
             .unwrap()
     }
@@ -1847,7 +2053,11 @@ mod tests {
             (owner.id.clone(), "new@x.com".into())
         );
 
-        assert!(!db.set_disabled(owner.id, true, 0).await.unwrap());
+        assert!(
+            !db.set_disabled(owner.id, true, By::here("", 0))
+                .await
+                .unwrap()
+        );
     }
 
     #[test]

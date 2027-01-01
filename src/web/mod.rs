@@ -6,6 +6,7 @@
 //! it sends to Tempo.
 
 mod cookies;
+mod history;
 mod pages;
 mod signin;
 
@@ -24,6 +25,7 @@ use url::Url;
 
 use crate::Server;
 use crate::apps::{Manifest, Registry};
+use crate::audit::By;
 use crate::db::{Account, Offer};
 use crate::passkey::For;
 
@@ -33,6 +35,8 @@ pub fn router(server: &Server) -> Router {
         .route("/style.css", get(stylesheet))
         .route("/copy.js", get(copy_script))
         .route("/passkey.js", get(passkey_script))
+        .route("/history.js", get(history_script))
+        .route("/history", get(history::show))
         .route("/login", get(signin::login))
         .route("/login/google", get(signin::google))
         .route("/auth/google/callback", get(signin::google_callback))
@@ -191,6 +195,12 @@ async fn copy_script(headers: HeaderMap) -> Response {
     etag::serve_bytes(&headers, kind, file, &etag::of(file))
 }
 
+async fn history_script(headers: HeaderMap) -> Response {
+    let file = include_bytes!("../../static/history.js");
+    let kind = "text/javascript; charset=utf-8";
+    etag::serve_bytes(&headers, kind, file, &etag::of(file))
+}
+
 async fn passkey_script(headers: HeaderMap) -> Response {
     let file = include_bytes!("../../static/passkey.js");
     let kind = "text/javascript; charset=utf-8";
@@ -229,14 +239,15 @@ impl FromRequestParts<Server> for User {
 }
 
 /// The owner. To anyone else the route does not exist.
-struct Owner;
+struct Owner(Account);
 
 impl FromRequestParts<Server> for Owner {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, s: &Server) -> Result<Self, Error> {
-        match User::from_request_parts(parts, s).await?.0.owner {
-            true => Ok(Owner),
+        let user = User::from_request_parts(parts, s).await?.0;
+        match user.owner {
+            true => Ok(Owner(user)),
             false => Err(Error::NotFound),
         }
     }
@@ -303,7 +314,7 @@ async fn home(State(s): State<Server>, MaybeUser(user): MaybeUser) -> Page {
 }
 
 async fn remove_passkey(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
-    match s.db.remove_passkey(user.id, f.id).await? {
+    match s.db.remove_passkey(user.id, f.id, (s.now)()).await? {
         true => Ok(Redirect::to("/#signing-in")),
         false => Err(Error::NotFound),
     }
@@ -311,10 +322,10 @@ async fn remove_passkey(State(s): State<Server>, User(user): User, Form(f): Form
 
 /// The owner lets somebody who has lost their way in make a new one. Only the
 /// owner: whoever has the link has the account.
-async fn create_recovery(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Page {
+async fn create_recovery(State(s): State<Server>, Owner(me): Owner, Form(f): Form<Id>) -> Page {
     let now = (s.now)();
     let account = s.db.account(f.id.clone()).await?.ok_or(Error::NotFound)?;
-    let token = s.db.create_recovery(f.id, now).await?;
+    let token = s.db.create_recovery(f.id, By::here(&me.id, now)).await?;
     let token = token.ok_or(Error::NotFound)?;
     let name = account.name;
     Ok(pages::NewLink {
@@ -381,7 +392,7 @@ async fn logout(State(s): State<Server>, parts: Parts) -> Result<Response, Error
 }
 
 async fn logout_everywhere(State(s): State<Server>, User(user): User) -> Result<Response, Error> {
-    s.db.sign_out_everywhere(user.id).await?;
+    s.db.sign_out_everywhere(user.id, (s.now)()).await?;
     Ok(cookies::clear_session(&s, Redirect::to(HOME)))
 }
 
@@ -455,7 +466,7 @@ impl Name {
 }
 
 async fn rename(State(s): State<Server>, User(user): User, Form(name): Form<Name>) -> Done {
-    s.db.rename(user.id, name.check()?).await?;
+    s.db.rename(user.id, name.check()?, (s.now)()).await?;
     Ok(Redirect::to(HOME))
 }
 
@@ -566,7 +577,7 @@ async fn withdraw_invite(
     Inviter(user): Inviter,
     Form(f): Form<Id>,
 ) -> Done {
-    found(s.db.withdraw_invite(f.id, user).await?)
+    found(s.db.withdraw_invite(f.id, user, (s.now)()).await?)
 }
 
 /// Empty is none.
@@ -587,25 +598,27 @@ struct Limit {
     limit: String,
 }
 
-async fn set_invite_limit(State(s): State<Server>, _: Owner, Form(f): Form<Limit>) -> Done {
+async fn set_invite_limit(State(s): State<Server>, Owner(me): Owner, Form(f): Form<Limit>) -> Done {
     let limit = check_limit(&f.limit)?;
     found_account(
-        s.db.set_invite_limit(f.id.clone(), limit, (s.now)())
+        s.db.set_invite_limit(f.id.clone(), limit, By::here(&me.id, (s.now)()))
             .await?,
         &f.id,
     )
 }
 
-async fn disable(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
+async fn disable(State(s): State<Server>, Owner(me): Owner, Form(f): Form<Id>) -> Done {
     found_account(
-        s.db.set_disabled(f.id.clone(), true, (s.now)()).await?,
+        s.db.set_disabled(f.id.clone(), true, By::here(&me.id, (s.now)()))
+            .await?,
         &f.id,
     )
 }
 
-async fn enable(State(s): State<Server>, _: Owner, Form(f): Form<Id>) -> Done {
+async fn enable(State(s): State<Server>, Owner(me): Owner, Form(f): Form<Id>) -> Done {
     found_account(
-        s.db.set_disabled(f.id.clone(), false, (s.now)()).await?,
+        s.db.set_disabled(f.id.clone(), false, By::here(&me.id, (s.now)()))
+            .await?,
         &f.id,
     )
 }
@@ -664,7 +677,11 @@ async fn delete(
         ));
     }
     let own = account.id == mine;
-    if !s.db.delete_account(account.id, (s.now)()).await? {
+    if !s
+        .db
+        .delete_account(account.id, By::here(&mine, (s.now)()))
+        .await?
+    {
         return Err(Error::NotFound);
     }
     if !own {
@@ -762,12 +779,12 @@ async fn agree(
             (id, yes)
         })
         .collect();
-    s.db.answer(answers, user.id, (s.now)()).await?;
+    s.db.answer(answers, By::here(&user.id, (s.now)())).await?;
     Ok(Redirect::to(HOME))
 }
 
 async fn withdraw_link(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
-    found(s.db.withdraw_link(f.id, user.id).await?)
+    found(s.db.withdraw_link(f.id, user.id, (s.now)()).await?)
 }
 
 /// One person this account is connected with, and what they share.
@@ -780,9 +797,12 @@ async fn show_person(State(s): State<Server>, User(user): User, Query(q): Query<
 }
 
 async fn disconnect(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
-    found(s.db.disconnect(user.id, f.id).await?)
+    found(s.db.disconnect(user.id, f.id, (s.now)()).await?)
 }
 
 async fn revoke_grant(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
-    found(s.db.revoke_grant(f.id, user.id).await?)
+    found(
+        s.db.revoke_grant(f.id, By::here(&user.id, (s.now)()))
+            .await?,
+    )
 }

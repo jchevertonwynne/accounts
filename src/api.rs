@@ -17,6 +17,7 @@ use subtle::ConstantTimeEq as _;
 
 use crate::Server;
 use crate::apps::Manifest;
+use crate::audit::By;
 use crate::db::{Asked, Caller, Grant, Person, Shared};
 
 /// The name of the app that is calling.
@@ -274,6 +275,7 @@ async fn ask(
         true => (me.clone(), q.account),
         false => (q.account, me.clone()),
     };
+    let by = By::within(&app, &me, (s.now)());
     let grant = Grant {
         id: String::new(),
         app,
@@ -281,7 +283,7 @@ async fn ask(
         subject,
         grantee,
     };
-    match s.db.ask(grant, me, (s.now)()).await? {
+    match s.db.ask(grant, by).await? {
         Asked::Sent => Ok(StatusCode::NO_CONTENT),
         Asked::Strangers => Err(refuse("you aren't connected with them")),
         Asked::Already => Err(Error::Refused(
@@ -316,7 +318,8 @@ async fn accept(
     Json(q): Json<Line>,
 ) -> Result<StatusCode, Error> {
     let me = who(&s, &app, q.token).await?.account.id;
-    changed(s.db.accept(app, q.id, me, (s.now)()).await?)
+    let by = By::within(&app, &me, (s.now)());
+    changed(s.db.accept(app, q.id, by).await?)
 }
 
 async fn seen(
@@ -334,7 +337,8 @@ async fn end(
     Json(q): Json<Line>,
 ) -> Result<StatusCode, Error> {
     let me = who(&s, &app, q.token).await?.account.id;
-    changed(s.db.end_sharing(app, q.id, me).await?)
+    let by = By::within(&app, &me, (s.now)());
+    changed(s.db.end_sharing(app, q.id, by).await?)
 }
 
 #[derive(Deserialize)]

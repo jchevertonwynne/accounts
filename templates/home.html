@@ -71,6 +71,11 @@
 	</ul>
 </section>
 {% endif %}
+<section>
+	<h2>History</h2>
+	<p>{% if user.owner %}Invites, sharing, sign-ins and changes to anyone's account.{% else %}What's been shared with you and by you, and changes to your account.{% endif %}</p>
+	<a class="button quiet" href="/history">See history</a>
+</section>
 <section id="signing-in">
 	<h2>How you sign in</h2>
 	<ul>

@@ -109,7 +109,7 @@ pub async fn google_callback(
         .identify(&q.code, &pending.nonce, &pending.verifier, (s.now)())
         .await
         .map_err(|err| Error::Internal(err.context("sign in with Google")))?;
-    let res = finish(&s, "google", who, pending.purpose).await?;
+    let res = finish(&s, "google", who, pending.purpose, device(&headers)).await?;
     Ok(cookies::clear_sign_in(&s, res))
 }
 
@@ -120,7 +120,11 @@ pub struct Dev {
     invite: String,
 }
 
-pub async fn dev_login(State(s): State<Server>, Form(f): Form<Dev>) -> Result<Response, Error> {
+pub async fn dev_login(
+    State(s): State<Server>,
+    headers: HeaderMap,
+    Form(f): Form<Dev>,
+) -> Result<Response, Error> {
     if !matches!(*s.login, Login::Dev) {
         return Err(Error::NotFound);
     }
@@ -133,7 +137,7 @@ pub async fn dev_login(State(s): State<Server>, Form(f): Form<Dev>) -> Result<Re
         next: f.next,
         invite: f.invite,
     };
-    finish(&s, "dev", who, purpose).await
+    finish(&s, "dev", who, purpose, device(&headers)).await
 }
 
 async fn finish(
@@ -141,6 +145,7 @@ async fn finish(
     provider: &'static str,
     who: Identity,
     purpose: Purpose,
+    device: &'static str,
 ) -> Result<Response, Error> {
     let invite = Some(purpose.invite).filter(|i| !i.is_empty());
     // An invite can come with things to agree to; that page goes on home if not.
@@ -148,7 +153,9 @@ async fn finish(
         Some(_) => AGREE,
         None => local(&purpose.next),
     };
-    let done = s.db.sign_in(provider, who, invite, (s.now)()).await?;
+    let done =
+        s.db.sign_in(provider, who, invite, device, (s.now)())
+            .await?;
     signed_in(s, done, next, NO_GOOGLE)
 }
 
@@ -190,6 +197,7 @@ pub struct PasskeySignIn {
 
 pub async fn passkey_sign_in(
     State(s): State<Server>,
+    headers: HeaderMap,
     Form(f): Form<PasskeySignIn>,
 ) -> Result<Response, Error> {
     let credential = f.signed.credential.clone();
@@ -199,7 +207,9 @@ pub async fn passkey_sign_in(
     s.passkeys
         .signed(&key, &f.signed, (s.now)())
         .map_err(refused)?;
-    let done = s.db.sign_in_with(credential, (s.now)()).await?;
+    let done =
+        s.db.sign_in_with(credential, device(&headers), (s.now)())
+            .await?;
     signed_in(&s, done, local(&f.next), NO_PASSKEY)
 }
 

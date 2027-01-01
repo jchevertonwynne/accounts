@@ -1354,3 +1354,229 @@ async fn the_owner_can_let_someone_back_in() {
     let res = lost.get(&format!("/recover?t={link}")).await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
 }
+
+impl Browser<'_> {
+    /// The sentences on the history page, newest first.
+    async fn history(&mut self, query: &str) -> Vec<String> {
+        let page = self.get(&format!("/history{query}")).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        let lines = page.body.split("<li><div>").skip(1);
+        let text = |l: &str| l.split("<span>").next().unwrap().replace("&#39;", "'");
+        lines.map(text).collect()
+    }
+}
+
+#[tokio::test]
+async fn the_history_tells_each_side_what_happened() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    owner.post("/name", &[("name", "Jo")]).await;
+    let form = [("name", "Samuel"), ("them.weight", "coach"), ("limit", "2")];
+    let invite = owner.new_link("/invites", &form).await;
+    let mut sam = Browser::new(&w);
+    sam.dev_login("sam@x.com", &invite).await;
+    sam.post("/name", &[("name", "Sam")]).await;
+    sam.post("/name", &[("name", "Sam")]).await; // the same: no change
+
+    let (jo, me) = (owner.app_session().await, sam.app_session().await);
+    let asked = w.sharing(&me).await[0]["id"].clone();
+    w.answer(&me, "accept", &asked).await;
+    assert_eq!(w.answer(&me, "accept", &asked).await, StatusCode::CONFLICT);
+    let sam_id = w.caller(&me).await.1["account"]["id"].clone();
+    w.ask(&jo, &sam_id, "viewer", false).await;
+    let sharing = w.sharing(&me).await;
+    let asked = sharing.iter().find(|s| s["state"] == "asking").unwrap();
+    w.answer(&me, "end", &asked["id"]).await;
+    w.ask(&jo, &sam_id, "viewer", false).await;
+    let sharing = w.sharing(&jo).await;
+    let mine = sharing.iter().find(|s| s["state"] == "asked").unwrap();
+    w.answer(&jo, "end", &mine["id"]).await;
+    let page = format!("/person?id={}", sam_id.as_str().unwrap());
+    let page = owner.get(&page).await.body;
+    let (_, rest) = page.split_once("name=\"id\" value=\"").unwrap();
+    let id = rest.split('"').next().unwrap();
+    owner.post("/grants/revoke", &[("id", id)]).await;
+    let id = sam_id.as_str().unwrap();
+    owner
+        .post("/accounts/invites", &[("id", id), ("limit", "0")])
+        .await;
+    owner.post("/person/disconnect", &[("id", id)]).await;
+
+    assert_eq!(
+        sam.history("").await,
+        [
+            "Jo disconnected from you",
+            "Jo stopped you inviting people",
+            "Jo stopped you being their Coach (read only) in Weight tracker",
+            "Jo stopped asking to be your Viewer in Weight tracker",
+            "Jo asked to be your Viewer in Weight tracker",
+            "You said no to Jo being your Viewer in Weight tracker",
+            "Jo asked to be your Viewer in Weight tracker",
+            "You agreed to be Jo's Coach (read only) in Weight tracker",
+            "You changed your name from Samuel",
+            "Jo asked you to be their Coach (read only) in Weight tracker",
+            "You joined with Google, invited by Jo",
+        ]
+    );
+    let theirs = owner.history("").await;
+    assert_eq!(
+        theirs[..3],
+        [
+            "You disconnected from Sam",
+            "You stopped Sam inviting people",
+            "You stopped Sam being your Coach (read only) in Weight tracker",
+        ]
+    );
+    // By the name they have now, and from before they had joined.
+    let invited = "You invited Sam, to be your Coach (read only) in Weight tracker, \
+                   and let them invite 2 people";
+    assert!(theirs.contains(&invited.to_string()), "{theirs:#?}");
+    assert!(theirs.contains(&"Sam said no to you being their Viewer in Weight tracker".into()));
+    // Where it was done.
+    let page = sam.get("/history").await.body;
+    assert!(page.contains(" · in Weight tracker</span>"));
+}
+
+#[tokio::test]
+async fn the_history_is_nobody_elses() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let mut sam = w.browser("sam@x.com").await;
+    let mut alex = w.browser("alex@x.com").await;
+    sam.post("/name", &[("name", "Secret")]).await;
+    assert!(!alex.get("/history").await.body.contains("Secret"));
+    assert!(owner.get("/history").await.body.contains("Secret"));
+    let res = Browser::new(&w).get("/history").await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+
+    // Nor by asking for theirs by name, or anyone's who is not a contact.
+    let id = async |b: &mut Browser<'_>| {
+        let session = b.app_session().await;
+        let id = w.caller(&session).await.1["account"]["id"].clone();
+        id.as_str().unwrap().to_string()
+    };
+    let (sams, owners) = (id(&mut sam).await, id(&mut owner).await);
+    let res = alex.get(&format!("/history?with={sams}")).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    // With the owner, what alex sees is what is between the two of them.
+    let between = alex.history(&format!("?with={owners}")).await;
+    assert_eq!(between, ["You joined with Google, invited by owner"]);
+    let about = owner.history(&format!("?with={sams}")).await;
+    assert_eq!(
+        about,
+        [
+            "Secret changed their name from sam",
+            "Secret joined with Google, invited by you"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_account_takes_its_names_out_of_the_history() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let mut alex = w.browser("alex@x.com").await;
+    let mut sam = w.browser("sam@x.com").await;
+    sam.post("/name", &[("name", "Samantha")]).await;
+    alex.connect(&mut sam).await;
+    let form = [("id", ""), ("confirm", "DELETE")];
+    assert_eq!(
+        sam.post("/accounts/delete", &form).await.status,
+        StatusCode::OK
+    );
+
+    let all = owner.history("").await;
+    assert!(!all.join("\n").to_lowercase().contains("sam"), "{all:#?}");
+    assert!(all.contains(&"You invited somebody".into()));
+    assert!(all.contains(&"You invited alex".into()));
+    assert!(all.contains(&"A deleted account changed their name".into()));
+    assert!(all.contains(&"Somebody deleted their own account".into()));
+    assert_eq!(
+        alex.history("").await[0],
+        "An account connected with you was deleted, which ended anything they shared"
+    );
+    // Not merely off the page.
+    let raw = w.server.db.backup().await.unwrap();
+    let raw = String::from_utf8_lossy(&raw).to_lowercase();
+    assert!(raw.contains("alex") && !raw.contains("samantha"));
+    assert!(!raw.contains("\"name\":\"sam\""));
+}
+
+#[tokio::test]
+async fn ways_in_are_in_the_history() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    let mut sam = w.browser("sam@x.com").await;
+    let (phone, other) = (Phone::new(SITE), Phone::new(SITE));
+    sam.make_passkey("/", "/passkeys", "", &phone).await;
+    let credential = phone.make("")[0].1.clone();
+    Browser::new(&w).use_passkey("", &phone).await;
+    sam.post("/passkeys/remove", &[("id", &credential)]).await;
+    sam.post("/passkeys/remove", &[("id", &credential)]).await;
+    let id = owner.id_for("/accounts/disable").await.unwrap();
+    let id = [("id", &*id)];
+    let link = owner.new_link("/accounts/recover", &id).await;
+    sam.make_passkey(RECOVER.0, RECOVER.1, &link, &other).await;
+    sam.post("/logout/everywhere", &[]).await;
+    owner.post("/accounts/disable", &id).await;
+    owner.post("/accounts/disable", &id).await;
+    for _ in 0..3 {
+        Browser::new(&w).use_passkey("", &other).await;
+        Browser::new(&w).dev_login("sam@x.com", "").await;
+    }
+    w.advance(2 * 60 * 60);
+    Browser::new(&w).dev_login("sam@x.com", "").await;
+    owner.post("/accounts/enable", &id).await;
+    let all = owner.history(&format!("?with={}", id[0].1)).await;
+    assert_eq!(
+        all,
+        [
+            "You enabled sam's account",
+            "sam tried to sign in while disabled",
+            "sam tried to sign in while disabled",
+            "You disabled sam's account",
+            "sam signed out everywhere",
+            "sam used a new sign-in link, and made a passkey with it",
+            "You made a new sign-in link for sam",
+            "sam removed a passkey",
+            "sam signed in with a passkey",
+            "sam added a passkey",
+            "sam joined with Google, invited by you",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_history_comes_in_pages_and_runs_out() {
+    let w = world().await;
+    let mut owner = w.browser("owner@x.com").await;
+    for i in 0..60 {
+        owner.post("/name", &[("name", &format!("n{i}"))]).await;
+    }
+    let first = owner.history("").await;
+    assert_eq!(first.len(), 50);
+    assert_eq!(first[0], "You changed your name from n58");
+    let page = owner.get("/history").await.body;
+    let (_, older) = page.split_once("&amp;before=").unwrap();
+    let before = older.split('"').next().unwrap();
+    let second = owner.history(&format!("?with=&before={before}")).await;
+    assert_eq!(second.len(), 11);
+    assert_eq!(second[0], "You changed your name from n8");
+    assert_eq!(second[10], "You signed in with Google");
+    assert!(
+        !owner
+            .get(&format!("/history?before={before}"))
+            .await
+            .body
+            .contains("Older")
+    );
+
+    let day = 24 * 60 * 60;
+    w.advance(90 * day);
+    owner.dev_login("owner@x.com", "").await;
+    let all = owner.history(&format!("?before={before}")).await;
+    assert_eq!(all.len(), 10, "the old sign-in is gone");
+    w.advance(275 * day);
+    owner.dev_login("owner@x.com", "").await;
+    assert_eq!(owner.history("").await, ["You signed in with Google"]);
+}

@@ -38,6 +38,22 @@ claims the account. From then on it belongs to that Google login, and the flag
 is ignored: changing it hands nothing over. Until it is claimed, a wrong address
 can be corrected by restarting with the right one.
 
+## The history
+
+Every change to who can get in and who can see what is kept: invites,
+connections, roles asked for, agreed to and ended (from this site or within an
+app), accounts disabled or deleted, passkeys, and sign-ins. What people save in
+the apps is not in it, nor who looked at it. An entry is written in the same
+transaction as its change, and nothing edits one.
+
+The owner sees all of it at `/history`, and anyone else what they did or had done
+to them. Sign-ins are kept for 90 days and the rest for a year. Entries hold ids
+rather than names, and the few names written down are blanked when an account is
+deleted, so that what is left of it is "a deleted account".
+
+It starts from when this was added. Going back to an older backup takes the
+history back with it.
+
 ## Adding an app
 
 1. Make it a token: `openssl rand -hex 32`. The app gets the token, as a

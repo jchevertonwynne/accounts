@@ -11,11 +11,15 @@ use crate::db::{Account, Grant, Offer, Overview, Waiting, Ways};
 use crate::passkey::{ALGORITHMS, For};
 use crate::secret;
 
+pub fn html(page: &impl Template) -> Html<String> {
+    Html(page.render().expect("rendering into a string cannot fail"))
+}
+
 macro_rules! page {
     ($($name:ident)*) => {$(
         impl $name {
             pub fn page(&self) -> Html<String> {
-                Html(self.render().expect("rendering into a string cannot fail"))
+                html(self)
             }
         }
     )*};
@@ -166,11 +170,11 @@ pub struct Contact {
     lines: Vec<String>,
 }
 
-type Manifests = BTreeMap<String, Manifest>;
+pub type Manifests = BTreeMap<String, Manifest>;
 
 /// "Weight tracker" and "Coach (read only)". An app or role that has since gone
 /// is still named, by its bare name, so that it can still be ended.
-fn labels(manifests: &Manifests, app: &String, role: &String) -> (String, String) {
+pub fn labels(manifests: &Manifests, app: &String, role: &String) -> (String, String) {
     let manifest = manifests.get(app);
     let role = manifest
         .and_then(|m| m.roles.get(role))

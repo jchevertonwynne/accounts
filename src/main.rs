@@ -6,6 +6,7 @@
 
 mod api;
 mod apps;
+mod audit;
 mod db;
 mod google;
 mod passkey;
