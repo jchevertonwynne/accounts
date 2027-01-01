@@ -514,7 +514,14 @@ impl Home {
                 .map(|k| Item {
                     id: k.credential,
                     title: k.name,
-                    detail: format!("added {}, last used {}", day(k.created_at), day(k.used_at)),
+                    detail: {
+                        let (made, used) = (day(k.created_at), day(k.used_at));
+                        match &*k.made_on {
+                            // What signin::device says when it cannot tell.
+                            "Passkey" => format!("made {made}, last used {used}"),
+                            on => format!("made on {on}, {made}, last used {used}"),
+                        }
+                    },
                 })
                 .collect(),
             apps: s

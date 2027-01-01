@@ -261,6 +261,13 @@ CREATE TABLE wanted (
 ) STRICT;
 ";
 
+/// What a passkey is called became its owner's to choose, apart from where it
+/// was made: one in a password manager is on every device they have.
+const PASSKEY_NAMES: &str = "
+ALTER TABLE passkeys ADD COLUMN made_on TEXT NOT NULL DEFAULT '';
+UPDATE passkeys SET made_on = name;
+";
+
 /// A step that has shipped is never edited; a change is a new one at the end.
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
@@ -273,6 +280,7 @@ fn migrations() -> Migrations<'static> {
         M::up(PASSKEYS),
         M::up(EVENTS),
         M::up(DEVICES),
+        M::up(PASSKEY_NAMES),
     ])
 }
 
@@ -337,6 +345,8 @@ pub enum SignIn {
 pub struct Passkey {
     pub credential: String,
     pub name: String,
+    /// The kind of device it was made on.
+    pub made_on: String,
     pub created_at: i64,
     pub used_at: i64,
 }
@@ -762,10 +772,11 @@ impl Db {
         account: String,
         key: Key,
         name: &'static str,
+        made_on: &'static str,
         now: i64,
     ) -> Result<bool> {
         self.run("db.AddPasskey", move |c| {
-            let added = add_passkey(c, &account, &key, name, now)?;
+            let added = add_passkey(c, &account, &key, name, made_on, now)?;
             if added {
                 let device = name.into();
                 By::here(&account, now).did(c, What::PasskeyAdded { device }, None)?;
@@ -782,12 +793,13 @@ impl Db {
         ticket: Ticket,
         key: Key,
         name: &'static str,
+        made_on: &'static str,
         now: i64,
     ) -> Result<SignIn> {
         self.run("db.RedeemForPasskey", move |c| {
             purge(c, now)?;
             let id = match ticket {
-                Ticket::Invite(token) => accept_invite(c, &token, "", name, now)?,
+                Ticket::Invite(token) => accept_invite(c, &token, "", made_on, now)?,
                 Ticket::Recovery(token) => {
                     let to = find_recovery(c, &token, now)?;
                     c.execute(
@@ -795,7 +807,7 @@ impl Db {
                         [secret::hash(&token)],
                     )?;
                     if let Some(a) = &to {
-                        let device = name.into();
+                        let device = made_on.into();
                         By::here(&a.id, now).did(c, What::RecoveryUsed { device }, None)?;
                     }
                     to.map(|a| a.id)
@@ -804,7 +816,8 @@ impl Db {
             let Some(id) = id else {
                 return Ok(SignIn::BadInvite);
             };
-            anyhow::ensure!(add_passkey(c, &id, &key, name, now)?, "too many passkeys");
+            let added = add_passkey(c, &id, &key, name, made_on, now)?;
+            anyhow::ensure!(added, "too many passkeys");
             Ok(SignIn::Ok(new_session(c, &id, now)?))
         })
         .await
@@ -812,6 +825,23 @@ impl Db {
 
     pub async fn ways(&self, account: String) -> Result<Ways> {
         self.run("db.GetWays", move |c| ways(c, &account)).await
+    }
+
+    /// False if the account has no such passkey.
+    pub async fn rename_passkey(
+        &self,
+        account: String,
+        credential: String,
+        name: String,
+    ) -> Result<bool> {
+        self.run("db.RenamePasskey", move |c| {
+            let renamed = c.execute(
+                "UPDATE passkeys SET name = ? WHERE credential = ? AND account_id = ?",
+                [&name, &credential, &account],
+            )?;
+            Ok(renamed > 0)
+        })
+        .await
     }
 
     /// Takes a passkey away from its account. False if it is not there, or is
@@ -1907,33 +1937,42 @@ fn ways(c: &Connection, account: &str) -> Result<Ways> {
         )?,
         passkeys: c
             .prepare(
-                "SELECT credential, name, created_at, used_at FROM passkeys
+                "SELECT credential, name, made_on, created_at, used_at FROM passkeys
                  WHERE account_id = ? ORDER BY created_at, credential",
             )?
             .query_map([account], |r| {
                 Ok(Passkey {
                     credential: r.get(0)?,
                     name: r.get(1)?,
-                    created_at: r.get(2)?,
-                    used_at: r.get(3)?,
+                    made_on: r.get(2)?,
+                    created_at: r.get(3)?,
+                    used_at: r.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?,
     })
 }
 
-fn add_passkey(c: &Connection, account: &str, key: &Key, name: &str, now: i64) -> Result<bool> {
+fn add_passkey(
+    c: &Connection,
+    account: &str,
+    key: &Key,
+    name: &str,
+    made_on: &str,
+    now: i64,
+) -> Result<bool> {
     let added = c.execute(
         "INSERT INTO passkeys
-             (credential, account_id, public_key, algorithm, name, created_at, used_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?6
-         WHERE (SELECT count(*) FROM passkeys WHERE account_id = ?2) < ?7",
+             (credential, account_id, public_key, algorithm, name, made_on, created_at, used_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7
+         WHERE (SELECT count(*) FROM passkeys WHERE account_id = ?2) < ?8",
         params![
             key.credential,
             account,
             key.public_key,
             key.algorithm,
             name,
+            made_on,
             now,
             MAX_PASSKEYS
         ],

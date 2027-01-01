@@ -1293,6 +1293,37 @@ async fn a_passkey_is_added_used_and_removed() {
 }
 
 #[tokio::test]
+async fn a_passkey_is_called_what_keeps_it_until_its_owner_says() {
+    let w = world().await;
+    let mut sam = w.browser("sam@x.com").await;
+    let mut phone = Phone::new(SITE);
+    phone.model = 0xd548826e_79b4_db40_a3d8_11116f7e8349_u128.to_be_bytes();
+    sam.make_passkey("/", "/passkeys", "", &phone).await;
+    let home = sam.get("/").await.body;
+    assert!(home.contains("<strong>Bitwarden</strong>"), "{home}");
+
+    let credential = phone.make("")[0].1.clone();
+    let mut alex = w.browser("alex@x.com").await;
+    for (who, to, status) in [
+        (&mut alex, "Mine", StatusCode::NOT_FOUND),
+        (&mut Browser::new(&w), "Mine", StatusCode::FORBIDDEN),
+    ] {
+        let form = [("id", &*credential), ("name", to)];
+        assert_eq!(who.post("/passkeys/rename", &form).await.status, status);
+    }
+    for (to, status) in [
+        ("  ", StatusCode::BAD_REQUEST),
+        ("Vault <3", StatusCode::SEE_OTHER),
+    ] {
+        let form = [("id", &*credential), ("name", to)];
+        assert_eq!(sam.post("/passkeys/rename", &form).await.status, status);
+    }
+    let home = sam.get("/").await.body;
+    assert!(home.contains("<strong>Vault &#60;3</strong>"), "{home}");
+    assert_eq!(sam.use_passkey("", &phone).await.location, "/");
+}
+
+#[tokio::test]
 async fn disabling_and_deleting_stop_a_passkey() {
     let w = world().await;
     let mut owner = w.browser("owner@x.com").await;

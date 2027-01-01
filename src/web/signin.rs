@@ -224,11 +224,9 @@ pub async fn add_passkey(
         .passkeys
         .made(For::Account(&user.id), &made, now)
         .map_err(refused)?;
-    match s
-        .db
-        .add_passkey(user.id, key, device(&headers), now)
-        .await?
-    {
+    let device = device(&headers);
+    let name = made.keeper().unwrap_or(device);
+    match s.db.add_passkey(user.id, key, name, device, now).await? {
         true => Ok(Redirect::to("/#signing-in")),
         false => Err(Error::Bad(
             "You have as many passkeys as you can. Remove one you don't use.",
@@ -247,8 +245,10 @@ pub async fn join(
         .passkeys
         .made(For::Invite(&made.ticket), &made, now)
         .map_err(refused)?;
+    let device = device(&headers);
+    let name = made.keeper().unwrap_or(device);
     let ticket = Ticket::Invite(made.ticket);
-    let done = s.db.redeem(ticket, key, device(&headers), now).await?;
+    let done = s.db.redeem(ticket, key, name, device, now).await?;
     signed_in(&s, done, AGREE, NO_PASSKEY)
 }
 
@@ -266,14 +266,16 @@ pub async fn recover(
         .passkeys
         .made(For::Recovery(&made.ticket), &made, now)
         .map_err(refused)?;
+    let device = device(&headers);
+    let name = made.keeper().unwrap_or(device);
     let ticket = Ticket::Recovery(made.ticket);
-    match s.db.redeem(ticket, key, device(&headers), now).await? {
+    match s.db.redeem(ticket, key, name, device, now).await? {
         SignIn::BadInvite => Err(Error::Bad(BAD_RECOVERY)),
         done => signed_in(&s, done, HOME, NO_PASSKEY),
     }
 }
 
-/// What to call a passkey made in this browser, for telling it from the rest.
+/// What kind of device this is.
 pub fn device(headers: &HeaderMap) -> &'static str {
     let agent = headers
         .get(header::USER_AGENT)

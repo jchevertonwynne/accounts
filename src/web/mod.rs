@@ -50,6 +50,7 @@ pub fn router(server: &Server) -> Router {
         .route("/passkeys/join", post(signin::join))
         .route("/passkeys/recover", post(signin::recover))
         .route("/passkeys/remove", post(remove_passkey))
+        .route("/passkeys/rename", post(rename_passkey))
         .route("/recover", get(show_recover))
         .route("/notifications", post(choose_notices))
         .route("/notifications/devices", post(add_device))
@@ -444,6 +445,24 @@ async fn add_device(
 async fn remove_device(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {
     s.db.remove_device(user.id, f.id).await?;
     Ok(Redirect::to(NOTIFICATIONS))
+}
+
+#[derive(Deserialize)]
+struct PasskeyName {
+    id: String,
+    name: String,
+}
+
+async fn rename_passkey(
+    State(s): State<Server>,
+    User(user): User,
+    Form(f): Form<PasskeyName>,
+) -> Done {
+    let name = Name { name: f.name }.check()?;
+    match s.db.rename_passkey(user.id, f.id, name).await? {
+        true => Ok(Redirect::to("/#signing-in")),
+        false => Err(Error::NotFound),
+    }
 }
 
 async fn remove_passkey(State(s): State<Server>, User(user): User, Form(f): Form<Id>) -> Done {

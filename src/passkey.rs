@@ -59,6 +59,35 @@ pub struct Key {
     pub algorithm: i64,
 }
 
+/// Who a passkey is kept by, from the id that is in what it makes. They are
+/// from <https://github.com/passkeydeveloper/passkey-authenticator-aaguids>,
+/// and only the ones somebody here might have. Nothing vouches for it, so it is
+/// good for a name and no more.
+const KEEPERS: [(&str, &str); 16] = [
+    ("d548826e79b4db40a3d811116f7e8349", "Bitwarden"),
+    ("bada5566a7aa401fbd9645619a55120d", "1Password"),
+    (
+        "ea9b8d664d011d213ce4b6b48cb575d4",
+        "Google Password Manager",
+    ),
+    ("fbfc3007154e4ecc8c0b6e020557d7bd", "Apple Passwords"),
+    ("dd4ec289e01d41c9bb8970fa845d4bf2", "Apple Passwords"),
+    (
+        "d345266801fd4c12926c83a4204853aa",
+        "Microsoft Password Manager",
+    ),
+    ("08987058cadc4b81b6e130de50dcbe96", "Windows Hello"),
+    ("9ddd1817af5a4672a2b93e3dd95000a9", "Windows Hello"),
+    ("6028b017b1d44c02b4b3afcdafc96bb2", "Windows Hello"),
+    ("53414d53554e47000000000000000000", "Samsung Pass"),
+    ("50726f746f6e5061737350726f746f6e", "Proton Pass"),
+    ("531126d6e717415c93203d9aa6981239", "Dashlane"),
+    ("b84e404815dc4dd08640f4f60813c8af", "NordPass"),
+    ("b78a0a556ef8d246a042ba0f6d55050c", "LastPass"),
+    ("fdb141b25d84443e8a354698c205a502", "KeePassXC"),
+    ("eaecdef21c3156348639f1cbd9c00a08", "KeePassDX"),
+];
+
 /// What the page sends back once the browser has made a passkey.
 #[derive(Deserialize)]
 pub struct Made {
@@ -70,6 +99,19 @@ pub struct Made {
     auth_data: String,
     public_key: String,
     algorithm: i64,
+}
+
+impl Made {
+    /// What keeps it, if it says and is one we know.
+    pub fn keeper(&self) -> Option<&'static str> {
+        let auth_data = decode(&self.auth_data).ok()?;
+        // After the site, the flags and the counter.
+        let id = hex::encode(auth_data.get(37..53)?);
+        KEEPERS
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, name)| *name)
+    }
 }
 
 /// What the page sends back once the browser has signed with one.
@@ -259,6 +301,8 @@ pub mod fake {
         pub rp_id: String,
         pub origin: String,
         pub flags: u8,
+        /// Says which product it is; zeros from one that would rather not.
+        pub model: [u8; 16],
     }
 
     pub type Fields = Vec<(&'static str, String)>;
@@ -274,6 +318,7 @@ pub mod fake {
                 rp_id: origin.split("//").nth(1).unwrap().to_string(),
                 origin: origin.to_string(),
                 flags: PRESENT | VERIFIED,
+                model: [0; 16],
             }
         }
 
@@ -292,7 +337,7 @@ pub mod fake {
         pub fn make(&self, challenge: &str) -> Fields {
             let len = u16::try_from(self.id.len()).unwrap().to_be_bytes();
             let mut auth_data = self.auth_data(HAS_CREDENTIAL);
-            auth_data.extend([&[0; 16], &len[..], &self.id].concat());
+            auth_data.extend([&self.model, &len[..], &self.id].concat());
             // What comes before the point, for every P-256 key.
             let mut spki =
                 hex::decode("3059301306072a8648ce3d020106082a8648ce3d030107034200").unwrap();

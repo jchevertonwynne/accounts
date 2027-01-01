@@ -111,14 +111,24 @@
 		<li><div><strong>Google</strong><span>{{ user.email }}</span></div></li>
 		{%- endif %}
 		{%- for k in keys %}
-		<li>
-			<div><strong>{{ k.title }}</strong><span>{{ k.detail }}</span></div>
-			{%- if removable %}
-			<form method="post" action="/passkeys/remove">
-				<input type="hidden" name="id" value="{{ k.id }}">
-				<button class="quiet" aria-label="Remove: {{ k.title }}">Remove</button>
-			</form>
-			{%- endif %}
+		<li class="account">
+			<details class="manage">
+				<summary aria-label="Manage {{ k.title }}"><span class="who"><strong>{{ k.title }}</strong><span>{{ k.detail }}</span></span><span class="toggle" aria-hidden="true">Manage</span></summary>
+				<div class="controls">
+					<form method="post" action="/passkeys/rename">
+						<input type="hidden" name="id" value="{{ k.id }}">
+						<input name="name" value="{{ k.title }}" aria-label="Name for this passkey" maxlength="40" required autocomplete="off">
+						<button class="quiet">Rename</button>
+					</form>
+					{%- if removable %}
+					<form method="post" action="/passkeys/remove">
+						<input type="hidden" name="id" value="{{ k.id }}">
+						<button class="quiet" aria-label="Remove {{ k.title }}">Remove</button>
+					</form>
+					<p>Removing it stops it signing you in here. Delete it from wherever it's kept too.</p>
+					{%- endif %}
+				</div>
+			</details>
 		</li>
 		{%- endfor %}
 	</ul>
