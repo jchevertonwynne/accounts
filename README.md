@@ -179,4 +179,5 @@ and each deletes whatever it filed under those ids. Because it is always the
 whole list, an app that was down catches up, and one restored from an old backup
 deletes the data again.
 
-Backups taken before then still hold a copy, and the page says so.
+Backups taken before then still hold a copy until they are pruned, after about
+three months, and the page says so.

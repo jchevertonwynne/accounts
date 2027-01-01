@@ -24,6 +24,7 @@
 				{%- endif %}
 				<a class="button quiet delete" href="/accounts/delete?id={{ m.account.id }}">Delete</a>
 			</div>
+			<p>{% if m.account.disabled %}{{ m.account.name }} can't sign in. Everything they saved is kept, and Enable lets them back in.{% else %}Disable signs {{ m.account.name }} out everywhere and stops them signing in. Nothing is deleted, and you can undo it.{% endif %}</p>
 		</div>
 	</details>
 	{%- endif %}
